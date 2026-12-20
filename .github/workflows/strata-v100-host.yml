@@ -4,6 +4,8 @@ on:
   push:
     branches: [strata-v100-lab]
     paths:
+      - "engine/CMakeLists.txt"
+      - "engine/cmake/**"
       - "engine/include/strata/core/conversation_spill.hpp"
       - "engine/include/strata/core/conversation_file.hpp"
       - "engine/src/core/conversation_spill_test.cpp"
@@ -50,6 +52,29 @@ jobs:
           -pthread -o /tmp/conversation_spill_loop_test
       - name: Run SPM1/SPM2/SPM3 compatibility and spill tests
         run: /tmp/conversation_spill_loop_test
+
+  cmake-spill-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure the CPU-only conversation test target
+        run: >-
+          cmake -S engine -B /tmp/strata-v100-host-build
+          -DSTRATA_ENABLE_CUDA=OFF
+          -DSTRATA_ENABLE_HIP=OFF
+          -DSTRATA_ENABLE_SYCL=OFF
+          -DSTRATA_BUILD_TESTS=OFF
+          -DSTRATA_BUILD_CONVERSATION_TESTS=ON
+          -DSTRATA_BUILD_SPLIT=OFF
+          -DSTRATA_BUILD_INKLING=OFF
+          -DSTRATA_BUILD_INKLING2=OFF
+          -DSTRATA_BUILD_NEMOCHONK=OFF
+          -DSTRATA_NATIVE_EXPERTS=OFF
+      - name: Build the CMake conversation spill target
+        run: cmake --build /tmp/strata-v100-host-build --target conversation_spill_test --parallel 2
+      - name: Run the CMake conversation spill test
+        run: ctest --test-dir /tmp/strata-v100-host-build -R '^conversation_spill_test$' --output-on-failure
 
   server-shutdown:
     runs-on: ubuntu-latest
