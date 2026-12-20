@@ -556,6 +556,46 @@ int main() {
             sp.close();
         }
     }
+    {   // QUIT/EOF persistence: synchronously park the current conversation, then drain the background writer's RAM-parked items.
+        const fs::path quit_root = root / "quit-flush";
+        const SessionFileIdentity quit_id{0x5533, 0x6644};
+        auto quit_img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = std::move(ids);
+            s.live.gdn.assign(1 << 16, fill);
+            s.cvec = true;
+            return s;
+        };
+        std::string quit_error;
+        size_t adopted = 0;
+        ConversationSpill tier;
+        check(tier.open(quit_root, 32 << 20, quit_error, nullptr, &quit_id, &adopted), "QUIT flush: persistent tier opens");
+        {
+            BackgroundWriter<SavedConversation> writer([&](const SavedConversation& image) -> uint64_t {
+                uint64_t serial = 0;
+                std::string write_error;
+                return tier.put(image, quit_id, write_error, &serial) ? serial : 0;
+            });
+            writer.push(quit_img({1, 2, 3}, 1));
+            writer.push(quit_img({4, 5, 6}, 2));
+            check(tier.put(quit_img({7, 8, 9}, 3), quit_id, quit_error), "QUIT flush: current conversation is saved synchronously");
+            writer.wait_idle();
+            const auto done = writer.take_done();
+            check(done.size() == 2 && done[0].serial != 0 && done[1].serial != 0,
+                  "QUIT flush: all RAM-parked writes finish before shutdown");
+        }
+        check(tier.size() == 3, "QUIT flush: current plus both parked conversations are indexed");
+        tier.close();
+        ConversationSpill restarted;
+        check(restarted.open(quit_root, 32 << 20, quit_error, nullptr, &quit_id, &adopted) && adopted == 3 && restarted.size() == 3,
+              "QUIT flush: every conversation is available after restart");
+        check(restarted.best(std::vector<int32_t>{7, 8, 9, 10}, {}, true).tokens == 3 &&
+              restarted.best(std::vector<int32_t>{1, 2, 3, 10}, {}, true).tokens == 3 &&
+              restarted.best(std::vector<int32_t>{4, 5, 6, 10}, {}, true).tokens == 3,
+              "QUIT flush: all three persisted conversations match their next prompts");
+        restarted.close();
+        fs::remove_all(quit_root, ec);
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
