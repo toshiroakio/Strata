@@ -27,7 +27,7 @@ jobs:
         run: g++ --version
       - name: Build conversation spill host test
         run: >-
-          g++ -std=c++17 -O2 -Wall -Wextra
+          g++ -std=c++20 -O2 -Wall -Wextra
           -I engine/include
           engine/src/core/conversation_spill_test.cpp
           engine/src/core/conversation_file.cpp
