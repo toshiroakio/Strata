@@ -326,6 +326,7 @@ public:
     /// lock, under a budget reserved for it.
     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
         const size_t parts = 1 + image.stage_images.size();
+        if (parts > 64) { error = "too many layer-split stages for SSD spill"; return false; }
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(parts) << 20);   // the payload and the files' own tables
         uint64_t serial = 0;
         std::filesystem::path f;
