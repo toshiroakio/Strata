@@ -50,14 +50,17 @@ jobs:
           ARCHS: ${{ inputs.archs || '60;61;70' }}
           BUILD_VISION: ${{ inputs.build_vision || '1' }}
           MIN_RUNTIME: ${{ inputs.min_runtime || '0.1.81' }}
-          PYTHON: ${{ github.workspace }}/.venv/bin/python3
           CUDA_HOME: /usr/local/cuda
-          OUT: ${{ github.workspace }}/out
           STRATA_KEEP_SYMBOLS: '1'
         run: |
-          # the container's apt cmake is 3.22.1 (ubuntu22.04), below the engine's 3.24 floor; the venv carries
-          # the pinned cmake==4.4.3 / ninja==1.13.2 from terminal/requirements-build.txt - first on PATH
-          export PATH="${{ github.workspace }}/.venv/bin:$PATH"
+          # In a container job the github.workspace expression names a path on the runner host that does not exist
+          # inside the container; $PWD is the mounted workspace (the venv step above created .venv there). The
+          # container's apt cmake is 3.22.1 (ubuntu22.04), below the engine's 3.24 floor, so the venv's pinned
+          # cmake==4.4.3 / ninja==1.13.2 (terminal/requirements-build.txt) go first on PATH; PYTHON and OUT are
+          # resolved from $PWD for the same reason.
+          export PATH="$PWD/.venv/bin:$PATH"
+          export PYTHON="$PWD/.venv/bin/python3"
+          export OUT="$PWD/out"
           bash tools/packaging/build_cuda_linux.sh
       - name: Verify packages
         run: for d in out/*/; do .venv/bin/python tools/packaging/package_engine.py --verify "$d"; done
