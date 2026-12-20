@@ -427,6 +427,16 @@ int main() {
             return s;
         };
         const SessionFileIdentity id{11, 22}, other{11, 23};
+        {   // the persistent index has a hard bound on the number of stage files
+            ConversationSpill too_many;
+            std::string limit_error;
+            SavedConversation many;
+            many.live.ids = {1};
+            many.stage_images.resize(64);
+            check(too_many.open(root / "split-too-many", 128 << 20, limit_error) &&
+                  !too_many.put(many, id, limit_error) && limit_error.find("too many") != std::string::npos && too_many.size() == 0,
+                  "more than 64 stage files are rejected before writing");
+        }
         const fs::path kroot = root / "split-root";
         std::string err;
         {
