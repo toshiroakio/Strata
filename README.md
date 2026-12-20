@@ -1,3 +1,6 @@
+> [!NOTE]
+> **This is a fork.** This repository is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata), maintained for a personal deployment. The original project and its MIT license ([LICENSE](LICENSE)) belong to Niko1221.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
