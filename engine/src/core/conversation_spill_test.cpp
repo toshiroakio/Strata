@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -24,6 +26,11 @@ void check(bool ok, const char* what) {
 }
 constexpr uint64_t GiB = uint64_t(1) << 30;
 void touch(const fs::path& p) { std::ofstream(p) << "x"; }
+std::string session_magic(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    char b[4];
+    return in.read(b, sizeof b) ? std::string(b, sizeof b) : std::string();
+}
 }  // namespace
 
 int main() {
@@ -79,6 +86,8 @@ int main() {
             check(s.open(proot, cap, e, &cleaned, &A, &adopted) && s.persistent() && adopted == 0 && cleaned == 1, "persist: model A's start removes B's folder");
             check(!fs::exists(proot / spill_detail::persist_name(B.model)) && s.dir().filename() == spill_detail::persist_name(A.model), "persist: B's folder gone, A's is fp-<hex>");
             check(s.put(img({1, 2, 3, 4}, 7), A, e) && s.put(img({10, 11}, 8), A, e) && s.put(img({20, 21}, 9), A, e) && s.size() == 3, "persist: three entries written");
+            const fs::path legacy_meta = fs::path(s.entry(0).file).replace_extension(".meta");
+            check(session_magic(legacy_meta) == "SPM1", "legacy SPM1 index is still emitted for a non-loop entry");
             ConversationSpill other;   // a second live engine of the same model: falls back to its own per-process folder
             check(other.open(proot, cap, e, nullptr, &A, &adopted) && !other.persistent() && adopted == 0 && other.dir() != s.dir(), "persist: a second engine of the model gets its own folder");
             other.close();
@@ -197,6 +206,30 @@ int main() {
             check(t.open(proot, cap, e, nullptr, &A, &adopted) && adopted == 1 && !fs::exists(f0), "damage: a cut index file drops its entry");
         }
         fs::remove_all(proot, ec);
+#ifdef STRATA_WITH_LOOP
+        {   // SPM2 remains readable for a single-stage Loop entry.
+            const fs::path loop_root = root / "loop-format";
+            const SessionFileIdentity loop_id{0x3311, 0x4411};
+            SavedConversation loop_img;
+            loop_img.live.ids = {42, 43};
+            loop_img.live.gdn.assign(1 << 16, 0x5a);
+            loop_img.cvec = true;
+            loop_img.loop_key = 0xabcddcbaULL;
+            std::string loop_error;
+            size_t adopted_loop = 0;
+            ConversationSpill writer;
+            check(writer.open(loop_root, 16 << 20, loop_error, nullptr, &loop_id, &adopted_loop) &&
+                  writer.put(loop_img, loop_id, loop_error), "SPM2: write a single-stage Loop entry");
+            const fs::path meta = fs::path(writer.entry(0).file).replace_extension(".meta");
+            check(session_magic(meta) == "SPM2", "SPM2: the old single-stage Loop index marker is preserved");
+            writer.close();
+            ConversationSpill reader;
+            check(reader.open(loop_root, 16 << 20, loop_error, nullptr, &loop_id, &adopted_loop) && adopted_loop == 1,
+                  "SPM2: the previous Loop index is adopted after restart");
+            reader.close();
+            fs::remove_all(loop_root, ec);
+        }
+#endif
     }
     fs::remove_all(root, ec);
     {
@@ -437,6 +470,32 @@ int main() {
                   !too_many.put(many, id, limit_error) && limit_error.find("too many") != std::string::npos && too_many.size() == 0,
                   "more than 64 stage files are rejected before writing");
         }
+        {   // A second-stage publish failure must remove the first published file and the failed stage's temporary file.
+            int rename_attempts = 0;
+            SessionWriteOptions write_options;
+            write_options.durable = false;
+            write_options.fault = [&](const char* step) {
+                if (std::strcmp(step, "rename") == 0 && ++rename_attempts == 2) return EIO;
+                return 0;
+            };
+            ConversationSpill partial(std::move(write_options));
+            const fs::path partial_root = root / "split-partial-write";
+            std::string partial_error;
+            check(partial.open(partial_root, 64 << 20, partial_error), "partial stage write: open");
+            const fs::path partial_dir = partial.dir();
+            const bool put_ok = partial.put(split_img({4, 5, 6}, 0x31), id, partial_error);
+            check(!put_ok && rename_attempts == 2, "partial stage write: injected failure on the second stage publish");
+            check(partial.size() == 0 && partial.budget().used == 0 && partial.budget().reserved == 0,
+                  "partial stage write: no entry or disk budget reservation remains");
+            check(!fs::exists(partial_dir / "conv-1.session") && !fs::exists(partial_dir / "conv-1.s1.session") &&
+                  !fs::exists(partial_dir / "conv-1.meta"), "partial stage write: no published stage or index remains");
+            size_t leftovers = 0;
+            for (const auto& f : fs::directory_iterator(partial_dir))
+                if (f.path().filename() != ".lock") ++leftovers;
+            check(leftovers == 0, "partial stage write: failed temporary file is cleaned too");
+            partial.close();
+            fs::remove_all(partial_root, ec);
+        }
         const fs::path kroot = root / "split-root";
         std::string err;
         {
@@ -460,6 +519,7 @@ int main() {
             pdir = sp.dir();
             check(sp.put(split_img({1, 2, 3}, 5), id, err) && sp.put(split_img({7, 8}, 6), id, err) && sp.size() == 2, "two split entries");
             check(fs::exists(pdir / "conv-1.s1.session") && fs::exists(pdir / "conv-1.meta"), "the stage file and the index");
+            check(session_magic(pdir / "conv-1.meta") == "SPM3", "SPM3: split-stage count is stored in the new index format");
             SavedConversation back;
             const auto m = sp.best(std::vector<int32_t>{7, 8, 9}, {}, true);
             check(m.tokens == 2 && sp.take_serial(m.serial, id, {}, back, err) && back.stage_images.size() == 1 &&
