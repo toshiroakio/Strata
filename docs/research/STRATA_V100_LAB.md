@@ -128,10 +128,14 @@ Source verification: the fork's pre-change `generate.cpp` explicitly gated SSD s
 The host-only GitHub Actions workflow was corrected to compile as C++20 (the engine's CMake configuration sets `CMAKE_CXX_STANDARD 20`). It is now split into independent jobs so the spill and service/Python checks run in parallel.
 
 - Run [#3](https://github.com/toshiroakio/Strata/actions/runs/50658458235): all three jobs passed.
+- Run [#5](https://github.com/toshiroakio/Strata/actions/runs/50658771976): all five jobs passed, including the CMake CPU-only target and the first PLE helper test.
+- Run [#8](https://github.com/toshiroakio/Strata/actions/runs/50658996449): all five jobs passed after correcting the PLE budget arithmetic.
+- Run [#9](https://github.com/toshiroakio/Strata/actions/runs/50658999524): all five jobs passed on the updated helper and tests.
 - Standard spill test: **178 checks, 0 failed**.
 - `STRATA_WITH_LOOP` spill test: **181 checks, 0 failed**; this run exercises SPM1, SPM2 and SPM3 paths, including the SPM2 backward-compatibility case.
 - Server shutdown policy: **3 Python tests passed**.
 - The C++ test covers stage-file round-trip, persistent SPM3 index/restart adoption, missing stage recovery, partial publish failure cleanup, and a writer-drain/QUIT sequence.
+- The standalone CMake CPU-only build configures, builds `conversation_spill_test`, and passes CTest (1/1). The PLE helper suite passes 5/5 tests, with exact integer arithmetic aligned to the row cache's 8-way set allocation.
 
 The C++ QUIT test exercises the expected flush sequence around `BackgroundWriter::wait_idle()`; it does not start the full generate engine or send an actual server QUIT request. CUDA/generate.cpp integration is not covered by this host-only run.
 
@@ -147,4 +151,4 @@ Added [V100_DFLASH2_RU_MATRIX.md](V100_DFLASH2_RU_MATRIX.md), grounded in the pi
 
 The current branch source's `engine/CMakeLists.txt` reports engine **0.1.85**; the installed target discussed in the initial audit was **0.1.84**. Do not call builds or benchmarks from this branch exact 0.1.84 results. The exact 0.1.84 source/build still needs to be pinned and tested separately.
 
-Latest workflow update adds a CMake CPU-only `conversation_spill_test` target job and a PLE helper test job; that expanded run is pending/awaiting results at the time of this note. No CUDA toolkit/V100 device or staging model files were available here, so no sm_70 build or DFlash2/PLE GPU benchmark is claimed. No production config/defaults, server, process, or `main` branch was changed; all commits remain on `strata-v100-lab`.
+The expanded parallel workflow now has five independent jobs: standard spill host test, Loop-format compatibility, CMake host target, server shutdown Python tests, and PLE capacity helper tests. The latest full run (#9) passed all five. No CUDA toolkit/V100 device or staging model files were available here, so no sm_70 build or DFlash2/PLE GPU benchmark is claimed. No production config/defaults, server, process, or `main` branch was changed; all commits remain on `strata-v100-lab`.
