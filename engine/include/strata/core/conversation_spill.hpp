@@ -274,6 +274,9 @@ private:
 /// writer drops the oldest).  An entry is listed only once its file is complete.
 class ConversationSpill {
 public:
+    // The write options are injectable so host tests can force a failure on a later stage and prove rollback.
+    explicit ConversationSpill(SessionWriteOptions write_options = {}) : write_options_(std::move(write_options)) {}
+
     struct Entry {
         uint64_t serial = 0;
         std::filesystem::path file;                      // the first stage's
@@ -350,7 +353,7 @@ public:
         uint64_t written = 0;
         for (size_t k = 0; ok && k < parts; ++k) {   // (session_file_write writes the image it is given, not its stage images)
             size_t n = 0;
-            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error);
+            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error, write_options_);
             written += n;
         }
         if (!ok) {
@@ -704,6 +707,7 @@ private:
         return s;
     }
     mutable std::mutex mu_;
+    SessionWriteOptions write_options_;
     SpillNamespace ns_;
     SpillBudget budget_;
     std::vector<Entry> entries_;
