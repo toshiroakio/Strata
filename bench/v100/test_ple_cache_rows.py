@@ -16,9 +16,9 @@ class PleCacheRowsTest(unittest.TestCase):
                 self.assertGreater(rows, 0)
                 self.assertEqual(rows % 8, 0)
                 self.assertLessEqual(estimated, budget * (1 << 20))
-                next_rows = rows + 8
-                next_estimated = next_rows * row_bytes + next_rows * 4 + next_rows // 8
-                self.assertGreater(next_estimated, budget * (1 << 20))
+                next_set_bytes = (row_bytes + 4) * 8 + 1
+                next_set_estimated = estimated + next_set_bytes
+                self.assertGreater(next_set_estimated, budget * (1 << 20))
 
     def test_fp8_cache_is_larger_than_iq4_nl(self):
         iq_rows, iq_bytes = rows_for_budget(128, 90)
