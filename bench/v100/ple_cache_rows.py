@@ -21,11 +21,12 @@ def rows_for_budget(budget_mib: int, row_bytes: int) -> tuple[int, int]:
         raise ValueError("budget_mib must be positive")
     # RowCache: rows * row_bytes data + rows * 4-byte keys + rows/8
     # one-byte replacement cursors (8-way set associativity).
-    bytes_per_row = row_bytes + 4 + 1 / 8
-    max_slots = int(budget_mib * 1024 * 1024 // bytes_per_row)
-    # RowCache computes sets = rows // 8 and allocates sets * 8 slots.
-    rows = (max_slots // 8) * 8
-    estimate = int(rows * row_bytes + rows * 4 + rows // 8)
+    # Each complete 8-way set allocates 8 payloads, 8 uint32 keys and one
+    # replacement byte. Integer arithmetic avoids float rounding at budget edges.
+    bytes_per_set = (row_bytes + 4) * 8 + 1
+    sets = (budget_mib * 1024 * 1024) // bytes_per_set
+    rows = sets * 8
+    estimate = sets * bytes_per_set
     return rows, estimate
 
 
