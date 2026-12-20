@@ -1,0 +1,38 @@
+name: Strata V100 host-only checks
+
+on:
+  push:
+    branches: [strata-v100-lab]
+    paths:
+      - "engine/include/strata/core/conversation_spill.hpp"
+      - "engine/include/strata/core/conversation_file.hpp"
+      - "engine/src/core/conversation_spill_test.cpp"
+      - "engine/src/core/conversation_file.cpp"
+      - "terminal/serve/server.py"
+      - "terminal/serve/shutdown_policy.py"
+      - "terminal/serve/test_shutdown_policy.py"
+      - ".github/workflows/strata-v100-host.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show compiler
+        run: g++ --version
+      - name: Build conversation spill host test
+        run: >-
+          g++ -std=c++17 -O2 -Wall -Wextra
+          -I engine/include
+          engine/src/core/conversation_spill_test.cpp
+          engine/src/core/conversation_file.cpp
+          -pthread -o /tmp/conversation_spill_test
+      - name: Run conversation spill host test
+        run: /tmp/conversation_spill_test
+      - name: Run server shutdown policy tests
+        run: python3 -m unittest discover -s terminal/serve -p 'test_shutdown_policy.py' -v
