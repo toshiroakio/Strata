@@ -94,3 +94,27 @@
 - Не менялись production профили, systemd, параметры кэша, service и живые процессы.
 - Не cherry-pick-нуты NCX sm_70 commits: они уже присутствуют в текущем upstream-derived main и относятся к другой model path.
 - Patch рядом — **кандидат**, а не объявление готового production fix. Требуются compile/test на CUDA 12 sm_70 и точном q4_lite 0.1.84 source snapshot.
+
+
+## Update 2026-12-20 — layer-split SSD spill port committed to the lab branch
+
+The candidate change from `lwYeo/Strata` commit `b763bb380e78e4f1fdbe283b45142ac66a826479` was applied to the current source in `strata-v100-lab`. The patch's 21 original hunks matched the fork's current files exactly (11 in `conversation_spill.hpp`, 1 in its host test, 7 in `generate.cpp`, 2 in `terminal/serve/server.py`); this was a clean source-level application, not a claim that the old upstream commit itself is based on engine 0.1.84.
+
+Implemented in the branch:
+- Layer-split conversations are written as one session file per stage and reconstructed in stage order; partial stage-file writes are removed on failure.
+- Persistent metadata uses a new `SPM3` marker for split entries, retaining `SPM1` and `SPM2` parsing for existing one-stage and loop-key entries. Restart adoption checks that every stage file exists and the aggregate size matches.
+- Layer-split spill admission and SSD restore are no longer disabled by the `stages.empty()` gates.
+- With `--conversation-spill-persist`, QUIT parks the active conversation and evicts RAM-parked conversations through the background writer before exit; the server's QUIT wait is extended to 300 seconds. Signal handling is adjusted so the engine can complete this save path.
+- Added a host-only round-trip / persistence / restart-recovery test block and an explicit guard/test rejecting more than 64 stage files (the persistent index's supported bound).
+
+Commits on `strata-v100-lab`:
+- `ced24a1a1fe728f044f8c4c7d1eba8e64769c39e` — `generate.cpp`
+- `9aed74dc60875235680f8fde1bbe3871b26e08ff` — `conversation_spill.hpp`
+- `76b9ae2ee83a0cd03d3055e3766e36293fa7e213` — `conversation_spill_test.cpp`
+- `7230e35b34c8d447b7fef1156b66a98c2433d3c0` — `server.py`
+- `82fb6ff0b7b59186125e8a2b69df83b87dec3b01` — stage-count guard
+- `10d5435a4db130aa548808c76675165246c7f449` — stage-count regression test
+
+Source verification: the fork's pre-change `generate.cpp` explicitly gated SSD spill on `stages.empty()` and rejected images with `stage_images`; both gates are removed in the committed version. The existing `engine/CMakeLists.txt` already defines `conversation_spill_test` as a CTest target linked with Threads.
+
+**Not yet verified:** no CUDA 12 / sm_70 build, CTest run, multi-GPU layer-split execution, QUIT/restart integration test, or V100 benchmark was run in this environment. GitHub returned no push workflow runs for the last source commit. The branch is experimental and has not been merged or deployed. Exact release provenance for the installed engine package (0.1.84) still needs to be pinned to its build commit before calling this a version-exact backport.
