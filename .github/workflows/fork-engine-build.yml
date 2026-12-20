@@ -19,7 +19,7 @@ env:
   CCACHE_MAXSIZE: 3G
 jobs:
   engine:
-    name: engine ${{ inputs.shape }} cuda12
+    name: engine ${{ inputs.shape || 'q4_lite' }} cuda12
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.9.1-devel-ubuntu22.04   # glibc 2.35 (как релизные пакеты); для прода с glibc>=2.39 можно :12.9.1-devel-ubuntu24.04
     timeout-minutes: 180
@@ -44,21 +44,27 @@ jobs:
       - name: Build + package
         env:
           VARIANT: cuda12
-          SHAPE: ${{ inputs.shape }}
-          ARCHS: ${{ inputs.archs }}
-          BUILD_VISION: ${{ inputs.build_vision }}
-          MIN_RUNTIME: ${{ inputs.min_runtime }}
+          # a push event carries no inputs: fall back to the workflow_dispatch defaults, so a push builds
+          # the same q4_lite package instead of a shapeless one (empty SHAPE/ARCHS/BUILD_VISION/MIN_RUNTIME)
+          SHAPE: ${{ inputs.shape || 'q4_lite' }}
+          ARCHS: ${{ inputs.archs || '60;61;70' }}
+          BUILD_VISION: ${{ inputs.build_vision || '1' }}
+          MIN_RUNTIME: ${{ inputs.min_runtime || '0.1.81' }}
           PYTHON: ${{ github.workspace }}/.venv/bin/python3
           CUDA_HOME: /usr/local/cuda
           OUT: ${{ github.workspace }}/out
           STRATA_KEEP_SYMBOLS: '1'
-        run: bash tools/packaging/build_cuda_linux.sh
+        run: |
+          # the container's apt cmake is 3.22.1 (ubuntu22.04), below the engine's 3.24 floor; the venv carries
+          # the pinned cmake==4.4.3 / ninja==1.13.2 from terminal/requirements-build.txt - first on PATH
+          export PATH="${{ github.workspace }}/.venv/bin:$PATH"
+          bash tools/packaging/build_cuda_linux.sh
       - name: Verify packages
         run: for d in out/*/; do .venv/bin/python tools/packaging/package_engine.py --verify "$d"; done
       - uses: actions/upload-artifact@v4
-        with: { name: 'engine-package-${{ inputs.shape }}-cuda12', path: 'out/*/', retention-days: 30 }
+        with: { name: "engine-package-${{ inputs.shape || 'q4_lite' }}-cuda12", path: 'out/*/', retention-days: 30 }
       - uses: actions/upload-artifact@v4
-        with: { name: 'engine-symbols-${{ inputs.shape }}', path: 'symbols/', retention-days: 30, if-no-files-found: ignore }
+        with: { name: "engine-symbols-${{ inputs.shape || 'q4_lite' }}", path: 'symbols/', retention-days: 30, if-no-files-found: ignore }
   terminal:
     name: terminal linux-x86_64
     runs-on: ubuntu-24.04
