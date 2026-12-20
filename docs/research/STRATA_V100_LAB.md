@@ -118,3 +118,33 @@ Commits on `strata-v100-lab`:
 Source verification: the fork's pre-change `generate.cpp` explicitly gated SSD spill on `stages.empty()` and rejected images with `stage_images`; both gates are removed in the committed version. The existing `engine/CMakeLists.txt` already defines `conversation_spill_test` as a CTest target linked with Threads.
 
 **Not yet verified:** no CUDA 12 / sm_70 build, CTest run, multi-GPU layer-split execution, QUIT/restart integration test, or V100 benchmark was run in this environment. GitHub returned no push workflow runs for the last source commit. The branch is experimental and has not been merged or deployed. Exact release provenance for the installed engine package (0.1.84) still needs to be pinned to its build commit before calling this a version-exact backport.
+
+
+
+## Update 2026-12-20 — host tests, parallel CI, PLE and DFlash2 work
+
+### Verified host checks
+
+The host-only GitHub Actions workflow was corrected to compile as C++20 (the engine's CMake configuration sets `CMAKE_CXX_STANDARD 20`). It is now split into independent jobs so the spill and service/Python checks run in parallel.
+
+- Run [#3](https://github.com/toshiroakio/Strata/actions/runs/50658458235): all three jobs passed.
+- Standard spill test: **178 checks, 0 failed**.
+- `STRATA_WITH_LOOP` spill test: **181 checks, 0 failed**; this run exercises SPM1, SPM2 and SPM3 paths, including the SPM2 backward-compatibility case.
+- Server shutdown policy: **3 Python tests passed**.
+- The C++ test covers stage-file round-trip, persistent SPM3 index/restart adoption, missing stage recovery, partial publish failure cleanup, and a writer-drain/QUIT sequence.
+
+The C++ QUIT test exercises the expected flush sequence around `BackgroundWriter::wait_idle()`; it does not start the full generate engine or send an actual server QUIT request. CUDA/generate.cpp integration is not covered by this host-only run.
+
+### PLE work
+
+Added `bench/v100/ple_cache_rows.py` and `bench/v100/test_ple_cache_rows.py`, plus [V100_PLE_RAM_RELIEF.md](V100_PLE_RAM_RELIEF.md). Inspection showed the current branch already has direct 4 KiB PLE reads and a bounded 8-way row cache; the safe prototype is a budget-to-row-capacity helper and a reproducible A/B plan, not a second reader or a production code path. Defaults remain unchanged.
+
+### DFlash2 work
+
+Added [V100_DFLASH2_RU_MATRIX.md](V100_DFLASH2_RU_MATRIX.md), grounded in the pinned community P40 benchmark runner and its HybridSpec JSON. It defines V100 control/treatment cells, Russian numeric/prose/code quality gates, latency/acceptance metrics and provenance fields. The P40 sm_61 data is explicitly treated as a methodology reference, not V100 evidence.
+
+### Version and execution boundary
+
+The current branch source's `engine/CMakeLists.txt` reports engine **0.1.85**; the installed target discussed in the initial audit was **0.1.84**. Do not call builds or benchmarks from this branch exact 0.1.84 results. The exact 0.1.84 source/build still needs to be pinned and tested separately.
+
+Latest workflow update adds a CMake CPU-only `conversation_spill_test` target job and a PLE helper test job; that expanded run is pending/awaiting results at the time of this note. No CUDA toolkit/V100 device or staging model files were available here, so no sm_70 build or DFlash2/PLE GPU benchmark is claimed. No production config/defaults, server, process, or `main` branch was changed; all commits remain on `strata-v100-lab`.
