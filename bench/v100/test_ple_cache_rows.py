@@ -14,8 +14,9 @@ class PleCacheRowsTest(unittest.TestCase):
             for budget in (64, 128, 256, 512):
                 rows, estimated = rows_for_budget(budget, row_bytes)
                 self.assertGreater(rows, 0)
+                self.assertEqual(rows % 8, 0)
                 self.assertLessEqual(estimated, budget * (1 << 20))
-                next_rows = rows + 1
+                next_rows = rows + 8
                 next_estimated = next_rows * row_bytes + next_rows * 4 + next_rows // 8
                 self.assertGreater(next_estimated, budget * (1 << 20))
 
