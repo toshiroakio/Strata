@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 jobs:
-  host-only:
+  spill-host:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -34,5 +34,26 @@ jobs:
           -pthread -o /tmp/conversation_spill_test
       - name: Run conversation spill host test
         run: /tmp/conversation_spill_test
+
+  spill-loop-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build spill test with Loop metadata enabled
+        run: >-
+          g++ -std=c++20 -DSTRATA_WITH_LOOP -O2 -Wall -Wextra
+          -I engine/include
+          engine/src/core/conversation_spill_test.cpp
+          engine/src/core/conversation_file.cpp
+          -pthread -o /tmp/conversation_spill_loop_test
+      - name: Run SPM1/SPM2/SPM3 compatibility and spill tests
+        run: /tmp/conversation_spill_loop_test
+
+  server-shutdown:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
       - name: Run server shutdown policy tests
         run: python3 -m unittest discover -s terminal/serve -p 'test_shutdown_policy.py' -v
