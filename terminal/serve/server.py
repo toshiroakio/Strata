@@ -67,6 +67,7 @@ from urllib.parse import parse_qs, urlsplit, unquote
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve.shutdown_policy import conversation_spill_quit_wait
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
@@ -992,7 +993,7 @@ class StrataEngine:
             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
         # --conversation-spill-persist: at QUIT the engine first writes its conversations to the disk (GBs)
-        self.quit_s = 300 if "--conversation-spill-persist" in args else ENGINE_QUIT_WAIT_S
+        self.quit_s = conversation_spill_quit_wait(args, ENGINE_QUIT_WAIT_S, 300)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
