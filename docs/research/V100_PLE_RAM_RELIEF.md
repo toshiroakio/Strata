@@ -36,7 +36,7 @@ Examples for IQ4_NL:
 | 256 MiB | 2,851,896 | 255.999 MiB |
 | 512 MiB | 5,703,800 | 511.999 MiB |
 
-For FP8, use `--row-bytes 160`; for the same budgets the rounded row counts are 408,888 / 817,776 / 1,635,552 / 3,271,104. The calculator rounds down to a whole 8-way cache set, matching `RowCache::init` (which allocates `(rows / 8) * 8` slots). The helper is an experiment-planning utility, not a production policy and does not change any engine defaults.
+For FP8, use `--row-bytes 160`; for the same budgets the rounded row counts are 408,888 / 817,776 / 1,635,552 / 3,271,104. The calculator uses exact integer arithmetic per complete 8-way cache set: each set allocates 8 payloads, 8 uint32 keys and one replacement byte. This avoids floating-point rounding that could overrun or under-fill a configured budget. The helper is an experiment-planning utility, not a production policy and does not change any engine defaults.
 
 Run it with:
 
@@ -62,10 +62,10 @@ Keep all other arguments and the four-GPU split identical. Run these arms:
 |---|---|---:|---|
 | A | direct | 0 | no-cache lower-memory / SSD-I/O control |
 | B | direct | 1,048,576 | current default control |
-| C | direct | 712,975 | 64 MiB IQ4_NL cap |
-| D | direct | 1,425,951 | 128 MiB IQ4_NL cap |
-| E | direct | 2,851,903 | 256 MiB IQ4_NL cap |
-| F | direct | 5,703,807 | 512 MiB IQ4_NL cap |
+| C | direct | 712,968 | 64 MiB IQ4_NL cap |
+| D | direct | 1,425,944 | 128 MiB IQ4_NL cap |
+| E | direct | 2,851,896 | 256 MiB IQ4_NL cap |
+| F | direct | 5,703,800 | 512 MiB IQ4_NL cap |
 | G | mmap | n/a | diagnostic only; run only when host memory headroom is sufficient |
 
 Do not use `--ple-io ram` as a default candidate: it requests the whole table in host RAM. The mmap arm is a separate OS-page-cache control and must be stopped if host memory pressure becomes unsafe.
