@@ -31,12 +31,12 @@ Examples for IQ4_NL:
 
 | Budget | `--ple-row-cache` rows | Estimated cache |
 |---:|---:|---:|
-| 64 MiB | 712,975 | at most 64 MiB |
-| 128 MiB | 1,425,951 | at most 128 MiB |
-| 256 MiB | 2,851,903 | at most 256 MiB |
-| 512 MiB | 5,703,807 | at most 512 MiB |
+| 64 MiB | 712,968 | 63.999 MiB |
+| 128 MiB | 1,425,944 | 127.999 MiB |
+| 256 MiB | 2,851,896 | 255.999 MiB |
+| 512 MiB | 5,703,800 | 511.999 MiB |
 
-For FP8, use `--row-bytes 160`; row capacity is lower at the same memory budget. The helper is an experiment-planning utility, not a production policy and does not change any engine defaults.
+For FP8, use `--row-bytes 160`; for the same budgets the rounded row counts are 408,888 / 817,776 / 1,635,552 / 3,271,104. The calculator rounds down to a whole 8-way cache set, matching `RowCache::init` (which allocates `(rows / 8) * 8` slots). The helper is an experiment-planning utility, not a production policy and does not change any engine defaults.
 
 Run it with:
 
