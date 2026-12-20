@@ -709,7 +709,9 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
 class ConvCacheLog:
     """#596: the engine's conversation cache as its log tells it (the engine writes "strata serve: conversation
     cache: parked N tokens ...; parked=P bytes=B evictions=E" and "restored N tokens ...; parked=P bytes=B" to stderr,
-    which is the log): read on from where it was last read, from the start of the engine's current run."""
+    which is the log): read on from where it was last read, from the start of the engine's current run.  The q4_lite
+    engine's SSD tier lines ("SSD tier in ..., up to N MiB", "spilled N tokens ...; on SSD F, M MiB", "read N tokens
+    back ...") fill the same disk_* fields as strata-inkling's disk layer (_ink_line below)."""
     # #879: these two completed recovery messages follow ConversationCache::clear(), which removes every parked
     # entry and its retained K/V.  Keep history counters: the clear is not a cache park or restore event.
     CLEARED = re.compile(
@@ -736,6 +738,16 @@ class ConvCacheLog:
     INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
     INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
+    # The q4_lite engine's own words for its SSD tier (generate.cpp's spill lines, conversation_spill.hpp): on at the
+    # start with its cap (and what --conversation-spill-persist adopted from the last run), off with the reason (also
+    # "no SSD tier from now on", which closes an open tier), a conversation spilled to it or read back with the totals
+    # after it, and the save at the end - the same disk_* fields as the Inkling disk layer above.
+    SSD_TIER_ON = re.compile(r"conversation cache: SSD tier in .*, up to (\d+) MiB")
+    SSD_ADOPTED = re.compile(r"kept across restarts: (\d+) conversations? adopted from the last run, (\d+) MiB")
+    SSD_TIER_OFF = re.compile(r"conversation cache: no SSD tier")
+    SSD_SPILL = re.compile(r"conversation cache: spilled (\d+) tokens to the SSD tier .*? in [\d.]+ ms; on SSD (\d+), (\d+) MiB")
+    SSD_READ = re.compile(r"conversation cache: read (\d+) tokens back from the SSD tier in [\d.]+ ms .*; on SSD (\d+), (\d+) MiB")
+    SSD_SAVED = re.compile(r"conversation cache: saved for the next start in [\d.]+ s; on SSD (\d+), (\d+) MiB")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -803,6 +815,36 @@ class ConvCacheLog:
             st["restores"] += 1
             st["last_event"], st["last_tokens"], st["last_at"] = "restored from disk", int(m.group(1)), now
 
+    def _q4_line(self, line: str) -> None:
+        """One line of the q4_lite engine's SSD tier (see SSD_*): the same card, the same disk_* fields.  The parks,
+        restores and evictions are not touched here: the RAM tier's own "parked/restored ... parked= bytes=" lines
+        already count them (EVENT above), and a spill is where an evicted or unadmitted conversation goes, not a new
+        park.  A failed write or read counts nowhere: disk_writes and disk_reads are what the tier holds and did."""
+        st = self.state
+        m = self.SSD_TIER_ON.search(line)
+        if m:
+            st["disk_on"], st["disk_cap_mib"] = True, float(m.group(1))
+            m = self.SSD_ADOPTED.search(line)           # --conversation-spill-persist: what the last run left behind
+            if m:
+                st["disk_files"], st["disk_mib"] = int(m.group(1)), float(m.group(2))
+            return
+        if self.SSD_TIER_OFF.search(line):              # off at the start, or closed while running: nothing is on SSD
+            st["disk_on"], st["disk_files"], st["disk_mib"] = False, 0, 0.0
+            return
+        m = self.SSD_SPILL.search(line)
+        if m:
+            st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(2)), float(m.group(3))
+            st["disk_writes"] += 1
+            return
+        m = self.SSD_READ.search(line)
+        if m:
+            st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(2)), float(m.group(3))
+            st["disk_reads"] += 1
+            return
+        m = self.SSD_SAVED.search(line)                 # the end of a --conversation-spill-persist run
+        if m:
+            st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(1)), float(m.group(2))
+
     def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
@@ -854,6 +896,9 @@ class ConvCacheLog:
                     self._refused("alloc")
                 else:
                     self._refused(next((r for k, r in self.REASONS if k in text), "estimate" if text else "other"))
+                continue
+            if "SSD" in line:                           # the q4_lite engine's SSD tier lines (generate.cpp)
+                self._q4_line(line)
         return dict(self.state)
 
 
