@@ -11,6 +11,7 @@ on:
       - "terminal/serve/server.py"
       - "terminal/serve/shutdown_policy.py"
       - "terminal/serve/test_shutdown_policy.py"
+      - "bench/v100/**"
       - ".github/workflows/strata-v100-host.yml"
   workflow_dispatch:
 
@@ -57,3 +58,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run server shutdown policy tests
         run: python3 -m unittest discover -s terminal/serve -p 'test_shutdown_policy.py' -v
+
+  ple-capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run bounded PLE cache budget tests
+        run: python3 -m unittest discover -s bench/v100 -p 'test_ple_cache_rows.py' -v
+      - name: Print IQ4_NL and FP8 cache matrices
+        run: |
+          python3 bench/v100/ple_cache_rows.py --row-bytes 90 --budget-mib 64 128 256 512
+          python3 bench/v100/ple_cache_rows.py --row-bytes 160 --budget-mib 64 128 256 512
