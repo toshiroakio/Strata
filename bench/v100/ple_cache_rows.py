@@ -22,7 +22,9 @@ def rows_for_budget(budget_mib: int, row_bytes: int) -> tuple[int, int]:
     # RowCache: rows * row_bytes data + rows * 4-byte keys + rows/8
     # one-byte replacement cursors (8-way set associativity).
     bytes_per_row = row_bytes + 4 + 1 / 8
-    rows = int(budget_mib * 1024 * 1024 // bytes_per_row)
+    max_slots = int(budget_mib * 1024 * 1024 // bytes_per_row)
+    # RowCache computes sets = rows // 8 and allocates sets * 8 slots.
+    rows = (max_slots // 8) * 8
     estimate = int(rows * row_bytes + rows * 4 + rows // 8)
     return rows, estimate
 
