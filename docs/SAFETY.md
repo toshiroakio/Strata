@@ -143,7 +143,7 @@ check off, and it is never on by default.
 
 **The one-line install** (`curl ... | sh`, `irm ... | iex`) checks the Terminal archive's SHA-256 and the signed feed with the
 Terminal it just unpacked. The checksum and the key come from the same release as the archive, so the first install trusts
-HTTPS and the `Niko1221/Strata` release itself. What that means, and how to read the script first, is in
+HTTPS and the `toshiroakio/Strata` release itself. What that means, and how to read the script first, is in
 [SECURITY.md](../.github/SECURITY.md#how-far-to-trust-curl--sh-and-irm--iex). Later updates are checked against the key already on
 your PC.
 
@@ -191,12 +191,12 @@ The agent runs on a loopback address with a random token, so other programs on t
 
 ## Open source and reporting a problem
 
-Strata is MIT-licensed and the whole code is at [github.com/Niko1221/Strata](https://github.com/Niko1221/Strata). Read it, build
+Strata is MIT-licensed and the whole code is at [github.com/toshiroakio/Strata](https://github.com/toshiroakio/Strata). Read it, build
 it and compare. Strata has not had an outside security audit yet.
 
 To report a security problem, use GitHub's private reporting (the repository's **Security** tab), as described in
 [SECURITY.md](../.github/SECURITY.md). Ordinary questions and ideas can go to an
-[issue](https://github.com/Niko1221/Strata/issues).
+[issue](https://github.com/toshiroakio/Strata/issues).
 
 ## Where to check this in the code
 

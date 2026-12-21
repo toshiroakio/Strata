@@ -5,7 +5,7 @@ labels: ["enhancement"]
 body:
   - type: markdown
     value: |
-      Explain what you want in plain language. For a large feature, a new backend, a change to a default, or a refactor (>15 files or >600 lines), agree the scope here before opening a PR. Read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md).
+      Explain what you want in plain language. For a large feature, a new backend, a change to a default, or a refactor (>15 files or >600 lines), agree the scope here before opening a PR. Read [CONTRIBUTING.md](https://github.com/toshiroakio/Strata/blob/main/.github/CONTRIBUTING.md).
 
       Search open and closed issues first, and do not file speculative batch proposals generated from automated repository scans.
 

@@ -48,7 +48,7 @@ missing combination.
 **An update says it succeeded but `strata --version` is still old.**
 The Terminal switches to the updated Control on the next command, so run `strata --version` again. If it is still old,
 run the one-line installer once more; it keeps models and settings. The app, Control and engine have separate version
-numbers; see [updating](INSTALL.md#updating) and the [release notes](https://github.com/Niko1221/Strata/releases).
+numbers; see [updating](INSTALL.md#updating) and the [release notes](https://github.com/toshiroakio/Strata/releases).
 
 **A new engine misbehaves after an update.**
 Stop the model, then use the app's rollback control or `strata components rollback`. An update keeps the engine it
@@ -195,7 +195,7 @@ a bug report. Feed signatures and Windows code signing are different checks.
 The app stops its helpers, saves the installer in your temporary folder, starts it and closes. If Windows refuses to start it, Strata starts again as the
 old version and the update card gives Windows' reason with its number. 4551, 4552 and 1260 mean an application control policy (Smart App Control, App Control
 for Business or AppLocker) refused the installer: it is not code-signed yet (#8681), the same cause as the entry above. The old version keeps working and
-nothing is changed. Download `Strata-<version>-windows-x64-setup.exe` from the [release page](https://github.com/Niko1221/Strata/releases/latest), check its
+nothing is changed. Download `Strata-<version>-windows-x64-setup.exe` from the [release page](https://github.com/toshiroakio/Strata/releases/latest), check its
 SHA-256 against the one on the page, and run it. If Windows blocks that too, the choices are the ones above. 193 means the downloaded installer is not a
 whole program: press Update again. 225, 5 and 32 usually mean security software is holding or removing the file: wait a minute and press Update again.
 With no number in the message (the installer started and then failed), open Settings, Save logs, and read the line that starts with `[shell] app update:`
@@ -385,6 +385,6 @@ overwrite local branches or edits just to make `git pull` succeed.
 
 Look through a log before you send it, and never send an API key. Include model and quantization, OS, GPU/VRAM, RAM,
 driver, install route (app, Terminal or the installer), Strata and engine versions, exact command, expected result and
-actual error. Open an [issue](https://github.com/Niko1221/Strata/issues) and attach the log. Follow
+actual error. Open an [issue](https://github.com/toshiroakio/Strata/issues) and attach the log. Follow
 [CONTRIBUTING.md](../.github/CONTRIBUTING.md). The full table of error messages, with the older engine fixes, is in the
 [details](DETAILS.md#troubleshooting).

@@ -24,8 +24,8 @@ Small, well-evidenced PRs get reviewed and merged fast:
 
 ## Before starting
 
-1. Search [issues](https://github.com/Niko1221/Strata/issues) and
-   [pull requests](https://github.com/Niko1221/Strata/pulls), including closed discussions. Add new evidence to an
+1. Search [issues](https://github.com/toshiroakio/Strata/issues) and
+   [pull requests](https://github.com/toshiroakio/Strata/pulls), including closed discussions. Add new evidence to an
    existing thread when it covers your problem.
 2. Read [AGENTS.md](../AGENTS.md) and the documentation for the component you want to change.
 3. Get maintainer agreement on scope in an issue before substantial features, refactors, new backends, architecture
@@ -39,7 +39,7 @@ the situation, bring it to the original discussion and let a maintainer decide w
 
 ## Report a problem people can investigate
 
-Use the matching [issue form](https://github.com/Niko1221/Strata/issues/new/choose). A bug report should include:
+Use the matching [issue form](https://github.com/toshiroakio/Strata/issues/new/choose). A bug report should include:
 
 - The affected area and model/engine family.
 - The smallest steps or command that reproduce the problem, and the expected vs. actual behavior.
