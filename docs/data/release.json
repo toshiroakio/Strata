@@ -4,9 +4,9 @@
  "published": "2026-12-20",
  "product_version": "0.2.36",
  "terminal_version": "0.2.36",
- "control_version": "0.1.89",
+ "control_version": "0.1.88.1",
  "engines_from": "v0.2.36",
- "engine_version": "0.1.89",
+ "engine_version": "0.1.88.1",
  "planned_families": ["ling32", "nemochonk"],
   "assets": [
   "SHA256SUMS.txt",
