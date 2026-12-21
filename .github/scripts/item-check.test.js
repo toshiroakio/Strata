@@ -12,7 +12,7 @@ const bugForm = (over = {}) => {
     'What happened': 'Decode stops after two minutes with "CUDA error 700". I expected it to continue.',
     'Smallest steps or command that reproduce it': '_No response_',
     'Reproduction status': 'Reproduced locally',
-    'Strata version': 'Strata 0.2.36 · engine 0.1.87',
+    'Strata version': 'Strata 0.2.36 · engine 0.1.89',
     'Graphics card, memory and system': 'RTX 5070 12 GB · 64 GB RAM · Windows 11',
     ...over,
   };

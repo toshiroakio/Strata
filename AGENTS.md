@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Version 0.2.36, engine 0.1.87. Shipped public model families include
+Version 0.2.36, engine 0.1.89. Shipped public model families include
 NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Tencent Hy4-Flash,
 Qwen3.6-35B-A3B / Ornith-1.5, Inkling 2 Mini, and Ling-3.2-Air across NVIDIA
 (Pascal through Blackwell + DGX Spark), AMD (RDNA2/3/3.5/4 on Windows and Linux),
