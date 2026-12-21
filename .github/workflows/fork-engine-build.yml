@@ -84,15 +84,248 @@ jobs:
           python tools/packaging/smoke_terminal.py artifacts/*.tar.gz
       - uses: actions/upload-artifact@v4
         with: { name: terminal-linux-x86_64, path: 'artifacts/', retention-days: 30 }
-  # ВАРИАНТ A (ключи оффлайн, рекомендуется): подпись и фид ДЕЛАЮТ ЛОКАЛЬНО (шаги 2-6 build_recipe), CI только собирает.
-  # ВАРИАНТ B (всё в CI, приватный форк): ещё джоба с secrets FEED_KEY (приватный ключ Ed25519, base64):
-  # release:
-  #   needs: [engine, terminal]
-  #   runs-on: ubuntu-24.04
-  #   permissions: { contents: write }        # GITHUB_TOKEN: создание релиза + загрузка ассетов, PAT НЕ нужен
-  #   steps:
-  #     - actions/checkout@v4; setup-python 3.12
-  #     - download-artifact engine+terminal вRELEASE/.
-  #     - feed_tool.py sign-package / pack-engine --url-prefix= / build-feed --sequence <RASTUSHIY, напр. 100000> --shapes --key <из secret>
-  #     - feed_tool.py verify-feed RELEASE --pub <публичная часть из secret>
-  #     - POST /repos/toshiroakio/Strata/releases (GITHUB_TOKEN) + POST .../releases/{id}/assets?name=... (application/octet-stream), strata-feed.json ПОСЛЕДНИМ
+  # Signed feed release (the old "ВАРИАНТ B" sketch, now real): package the engine + control artifacts,
+  # sign them with the repository's own Ed25519 key (secret STRATA_FEED_KEY = the whole feed-key.json file),
+  # build strata-feed.json, and publish ONE full (non-draft, non-prerelease) GitHub release whose assets are
+  # exactly the archives the feed names. Every push to main produces a new feed release, and each one
+  # re-carries ALL archives the feed names (control + engine), even the ones that did not change, because
+  # clients read .../releases/latest/download, which serves only the newest full release's assets.
+  release:
+    name: signed feed release
+    needs: [engine, terminal]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write            # GITHUB_TOKEN: create the release + upload the assets; no PAT needed
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download the build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-package-${{ inputs.shape || 'q4_lite' }}-cuda12
+          path: pkg/
+      - uses: actions/download-artifact@v4
+        with:
+          name: terminal-linux-x86_64
+          path: artifacts/
+      - name: Write the signing key from the secret and rebuild the public half
+        env:
+          STRATA_FEED_KEY: ${{ secrets.STRATA_FEED_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$STRATA_FEED_KEY" ]; then
+            echo "::error::the STRATA_FEED_KEY secret is empty. Add it under Settings -> Secrets and variables -> Actions; the value is the whole feed-key.json file (alg/key_id/public/seed)."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$STRATA_FEED_KEY" > "$RUNNER_TEMP/feed-key.json"
+          chmod 600 "$RUNNER_TEMP/feed-key.json"
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, os.path.join(os.getcwd(), "terminal"))
+          from strata_control import signing
+          tmp = os.environ["RUNNER_TEMP"]
+          key = json.load(open(os.path.join(tmp, "feed-key.json")))
+          pub = {"keys": [signing.public_part(key)]}
+          with open(os.path.join(tmp, "feed-key.pub.json"), "w") as f:
+              json.dump(pub, f)
+          print("rebuilt the public half; key_id:", pub["keys"][0]["key_id"])
+          PY
+      - name: Compute the feed sequence (latest published feed + 1, floor 100001)
+        id: seq
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > "$RUNNER_TEMP/seq.txt"
+          import json, os, sys, urllib.request
+          tok = os.environ["GH_TOKEN"]
+          api = "https://api.github.com/repos/toshiroakio/Strata"
+          H = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + tok, "User-Agent": "strata-feed-release"}
+          def get(url):
+              req = urllib.request.Request(url, headers=H)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return json.load(r)
+          best = 0
+          try:
+              rels = get(api + "/releases?per_page=30")
+          except Exception as e:
+              sys.exit("::error::cannot list releases: %s" % e)
+          for rel in rels:
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              feed_asset = next((a for a in rel.get("assets", []) if a["name"] == "strata-feed.json"), None)
+              if feed_asset is None:
+                  continue
+              req = urllib.request.Request(feed_asset["browser_download_url"], headers={"User-Agent": "strata-feed-release"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  feed = json.load(r)
+              best = int(feed.get("sequence") or 0)
+              break
+          print(max(100001, best + 1))
+          PY
+          SEQ=$(cat "$RUNNER_TEMP/seq.txt")
+          echo "feed sequence: $SEQ"
+          echo "seq=$SEQ" >> "$GITHUB_OUTPUT"
+      - name: Sign the engine package, pack control + shapes, build and sign the feed
+        run: |
+          set -euo pipefail
+          df -h /
+          ENG_JSON=$(find pkg -name engine-component.json -print -quit)
+          if [ -z "$ENG_JSON" ]; then echo "::error::no engine-component.json found under pkg/"; exit 1; fi
+          ENGINE_DIR=$(dirname "$ENG_JSON")
+          echo "engine package folder: $ENGINE_DIR"
+          TERM_TGZ=$(find artifacts -name 'strata-terminal-*-linux-x86_64.tar.gz' -print -quit)
+          if [ -z "$TERM_TGZ" ]; then echo "::error::no strata-terminal-*-linux-x86_64.tar.gz found under artifacts/"; exit 1; fi
+          mkdir -p CONTROL RELEASE/control RELEASE/shapes
+          tar -xzf "$TERM_TGZ" -C CONTROL
+          INNER=$(find CONTROL -maxdepth 1 -mindepth 1 -type d -print -quit)
+          if [ -z "$INNER" ]; then echo "::error::the terminal bundle has no single top folder"; exit 1; fi
+          echo "terminal inner folder: $INNER"
+          VER=$(tr -d '[:space:]' < "$INNER/VERSION")
+          if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            echo "::error::the terminal VERSION '$VER' does not match the feed version pattern"; exit 1
+          fi
+          python3 - "$ENGINE_DIR" "$VER" <<'PY'
+          import json, sys
+          eng_dir, ver = sys.argv[1], sys.argv[2]
+          m = json.load(open(eng_dir + "/engine-component.json"))
+          if m.get("version") != ver:
+              sys.exit("::error::engine manifest version %r != terminal VERSION %r" % (m.get("version"), ver))
+          print("version cross-check OK:", ver)
+          PY
+          python3 tools/packaging/feed_tool.py sign-package "$ENGINE_DIR" --key "$RUNNER_TEMP/feed-key.json"
+          python3 tools/packaging/feed_tool.py pack-engine "$ENGINE_DIR" --out RELEASE/shapes --url-prefix=
+          python3 tools/packaging/feed_tool.py pack-control "$INNER" --version "$VER" --platform linux-x86_64 --out RELEASE/control --url-prefix=
+          python3 tools/packaging/feed_tool.py build-feed --out RELEASE --sequence "${{ steps.seq.outputs.seq }}" --key "$RUNNER_TEMP/feed-key.json" --control RELEASE/control --shapes RELEASE/shapes --no-dsv41-carry
+      - name: Verify the feed offline (no network)
+        run: |
+          set -euo pipefail
+          python3 tools/packaging/feed_tool.py verify-feed RELEASE --pub "$RUNNER_TEMP/feed-key.pub.json"
+      - name: Create the draft release, upload the assets (feed last), publish
+        run: |
+          set -euo pipefail
+          VER=$(tr -d '[:space:]' < "$(find CONTROL -name VERSION -print -quit)")
+          SEQ="${{ steps.seq.outputs.seq }}"
+          TAG="own-${VER}-feed${SEQ}"
+          COMMIT_SHA=$(git rev-parse HEAD)
+          API="https://api.github.com/repos/toshiroakio/Strata"
+          python3 - "$TAG" <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          tag = sys.argv[1]
+          tok = os.environ["GH_TOKEN"]
+          H = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + tok, "User-Agent": "strata-feed-release"}
+          url = "https://api.github.com/repos/toshiroakio/Strata/releases/tags/" + tag
+          try:
+              with urllib.request.urlopen(urllib.request.Request(url, headers=H), timeout=60) as r:
+                  rel = json.load(r)
+          except urllib.error.HTTPError as e:
+              if e.code == 404:
+                  sys.exit(0)
+              sys.exit("::error::cannot inspect an existing release for tag %s: HTTP %s" % (tag, e.code))
+          if rel.get("draft"):
+              req = urllib.request.Request(url, headers=H, method="DELETE")
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  r.read()
+              print("removed a leftover draft release for tag", tag)
+          else:
+              sys.exit("::error::a PUBLISHED release already exists for tag %s (id %s); the sequence logic should have avoided this" % (tag, rel.get("id")))
+          PY
+          python3 - "$TAG" "$COMMIT_SHA" "$VER" "$SEQ" > "$RUNNER_TEMP/meta.json" <<'PY'
+          import json, os, sys, urllib.request
+          tag, commit, ver, seq = sys.argv[1:5]
+          tok = os.environ["GH_TOKEN"]
+          body = {
+              "tag_name": tag,
+              "target_commitish": commit,
+              "name": "Strata %s signed feed (sequence %s)" % (ver, seq),
+              "body": "Signed update feed for the Strata fork: control %s + the q4_lite shape engine. Every archive this feed names is an asset of this release. Built by .github/workflows/fork-engine-build.yml (run %s)." % (ver, os.environ.get("GITHUB_RUN_ID", "?")),
+              "draft": True,
+              "prerelease": False,
+          }
+          req = urllib.request.Request("https://api.github.com/repos/toshiroakio/Strata/releases",
+                                       data=json.dumps(body).encode(),
+                                       headers={"Accept": "application/vnd.github+json", "Authorization": "Bearer " + tok,
+                                                "Content-Type": "application/json", "User-Agent": "strata-feed-release"},
+                                       method="POST")
+          with urllib.request.urlopen(req, timeout=60) as r:
+              rel = json.load(r)
+          print(json.dumps({"id": rel["id"], "upload_url": rel["upload_url"].split("{")[0], "html_url": rel["html_url"]}))
+          PY
+          META=$(cat "$RUNNER_TEMP/meta.json")
+          RID=$(printf '%s' "$META" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
+          UPLOAD=$(printf '%s' "$META" | python3 -c "import json,sys;print(json.load(sys.stdin)['upload_url'])")
+          HTML=$(printf '%s' "$META" | python3 -c "import json,sys;print(json.load(sys.stdin)['html_url'])")
+          echo "created draft release id=$RID tag=$TAG url=$HTML"
+          upload_asset() {
+            local f="$1" name code
+            name=$(basename "$f")
+            code=$(curl -sS -o "$RUNNER_TEMP/upload_resp.json" -w '%{http_code}' -X POST \
+              -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" --data-binary @"$f" "${UPLOAD}?name=${name}")
+            if [ "$code" != "201" ]; then
+              echo "::error::asset upload failed for $name (HTTP $code)"; cat "$RUNNER_TEMP/upload_resp.json" || true; exit 1
+            fi
+            echo "uploaded asset $name ($(stat -c%s "$f") bytes)"
+          }
+          # Order: the archives first, then install-manifest.txt, then the signature, then the feed LAST.
+          find RELEASE -type f \( -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.zip' \) | sort > "$RUNNER_TEMP/archives.txt"
+          if [ ! -s "$RUNNER_TEMP/archives.txt" ]; then echo "::error::no archives found in RELEASE/ to upload"; exit 1; fi
+          while IFS= read -r f; do upload_asset "$f"; done < "$RUNNER_TEMP/archives.txt"
+          upload_asset RELEASE/install-manifest.txt
+          upload_asset RELEASE/strata-feed.json.sig
+          upload_asset RELEASE/strata-feed.json
+          code=$(curl -sS -o "$RUNNER_TEMP/publish_resp.json" -w '%{http_code}' -X PATCH \
+            -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/json" -d '{"draft": false, "prerelease": false}' "$API/releases/$RID")
+          if [ "$code" != "200" ]; then
+            echo "::error::failed to publish the release (HTTP $code)"; cat "$RUNNER_TEMP/publish_resp.json" || true; exit 1
+          fi
+          echo "published release: $HTML"
+          { echo "TAG=$TAG"; echo "RELEASE_URL=$HTML"; } >> "$GITHUB_ENV"
+      - name: Confirm every archive the feed names is an asset of the published release
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          tok = os.environ["GH_TOKEN"]
+          tag = os.environ["TAG"]
+          H = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + tok, "User-Agent": "strata-feed-release"}
+          url = "https://api.github.com/repos/toshiroakio/Strata/releases/tags/" + tag
+          with urllib.request.urlopen(urllib.request.Request(url, headers=H), timeout=60) as r:
+              rel = json.load(r)
+          if rel.get("draft") or rel.get("prerelease"):
+              sys.exit("::error::release %s is not published (draft=%s prerelease=%s)" % (tag, rel.get("draft"), rel.get("prerelease")))
+          assets = {a["name"] for a in rel.get("assets", [])}
+          feed = json.load(open("RELEASE/strata-feed.json"))
+          named = set()
+          def walk(o):
+              if isinstance(o, dict):
+                  for v in o.values():
+                      walk(v)
+              elif isinstance(o, list):
+                  for v in o:
+                      walk(v)
+              elif isinstance(o, str) and o.endswith((".tar.gz", ".tar.xz", ".zip")):
+                  named.add(o.rsplit("/", 1)[-1])
+          walk(feed)
+          print("the feed names these archives:", sorted(named))
+          missing = sorted(n for n in named if n not in assets)
+          if missing:
+              sys.exit("::error::the release is missing archives the feed names: %s" % missing)
+          required = named | {"install-manifest.txt", "strata-feed.json", "strata-feed.json.sig"}
+          missing_req = sorted(n for n in required if n not in assets)
+          if missing_req:
+              sys.exit("::error::the release is missing required assets: %s" % missing_req)
+          print("OK: all %d feed-named archives + install-manifest.txt + .sig + feed are assets of the published release %s" % (len(named), tag))
+          PY
+      - name: Clean up the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/feed-key.json" "$RUNNER_TEMP/feed-key.pub.json"
