@@ -170,6 +170,7 @@ struct PleIoOptions {
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache, in ROWS: 1,048,576 x 90 B ~ 95 MB (IQ4_NL), ~160 MB (FP8),
                                      ///< ~335 MB (BF16); 0 disables
     bool io_thread = true;           ///< reads submitted by a worker thread, not the caller
+    bool io_uring = false;           ///< Linux-only experimental ring backend; Direct remains the default
     /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
     /// the prompt or token path. Needs RAM for the full table (28.8 GB IQ4_NL, 51.2 GB FP8). mlock on POSIX,
     /// the process working-set minimum plus VirtualLock on Windows; `locked()` reports the outcome.

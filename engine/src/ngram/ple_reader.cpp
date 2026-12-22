@@ -1,6 +1,7 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/io_uring_file.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
 #include <algorithm>
@@ -17,6 +18,7 @@ namespace strata::ngram {
 
 using platform::Completion;
 using platform::DirectFile;
+using platform::IoUringFile;
 using platform::now_us;
 
 double ReaderStats::percentile(double q) const {
@@ -108,6 +110,21 @@ struct TicketState {
 // (plus `wake`, which is thread-safe). Without `io_thread` the caller does all of it, as before.
 struct PleReader::Impl {
     DirectFile file;
+    IoUringFile uring_file;
+    bool use_uring = false;
+    bool open_file(const std::string& path, std::string& err) {
+        return use_uring ? uring_file.open(path, max_inflight, err) : file.open(path, err);
+    }
+    void close_file() { if (use_uring) uring_file.close(); else file.close(); }
+    bool file_is_open() const { return use_uring ? uring_file.is_open() : file.is_open(); }
+    uint64_t file_size() const { return use_uring ? uring_file.size() : file.size(); }
+    bool submit_read(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+        return use_uring ? uring_file.submit(offset, buffer, length, tag, err) : file.submit(offset, buffer, length, tag, err);
+    }
+    int wait_read(Completion* out, int max, int timeout_ms) {
+        return use_uring ? uring_file.wait(out, max, timeout_ms) : file.wait(out, max, timeout_ms);
+    }
+    void wake_read() { if (use_uring) uring_file.wake(); else file.wake(); }
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
@@ -164,7 +181,7 @@ struct PleReader::Impl {
             Job& j = inflight[s];
             j.issued_us = now_us();
             std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
-            if (!file.submit(j.offset, slot_buf(s), j.length, s, j.keepalive ? kerr : error)) {
+            if (!submit_read(j.offset, slot_buf(s), j.length, s, j.keepalive ? kerr : error)) {
                 if (j.keepalive) {                 // no more of them: the SSD may sleep as before
                     keep_us = 0;
                     j.keepalive = false;
@@ -303,7 +320,7 @@ struct PleReader::Impl {
             if (!release_delayed()) return false;
             timeout_ms = 0;                        // keep polling the held completions
         }
-        const int n = file.wait(got, 64, timeout_ms);
+        const int n = wait_read(got, 64, timeout_ms);
         return process(got, n);
     }
 
@@ -330,7 +347,7 @@ struct PleReader::Impl {
             const int timeout = delayed.empty() ? -1 : 0;
             lk.unlock();
             Completion got[64];
-            const int n = file.wait(got, 64, timeout);
+            const int n = wait_read(got, 64, timeout);
             lk.lock();
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
             cv_done.notify_all();
@@ -345,13 +362,15 @@ PleReader::~PleReader() {
 }
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-                     uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes) {
+                     uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes, bool io_uring) {
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
-    if (!impl_->file.open(path, err)) return false;
     impl_->row_bytes = row_bytes;
-    if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
+    impl_->max_inflight = max_inflight;
+    impl_->use_uring = io_uring;
+    if (!impl_->open_file(path, err)) { impl_->use_uring = false; return false; }
+    if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file_size()) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
@@ -398,21 +417,22 @@ void PleReader::close() {
             m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
         }
         m.cv_work.notify_all();
-        m.file.wake();
+        m.wake_read();
         m.worker.join();
     }
     // Outstanding reads must finish before their buffers are released (caller-thread mode, or a worker that
     // stopped on an error).
-    if (m.file.is_open()) {
+    if (m.file_is_open()) {
         while (m.free_slots.size() < m.max_inflight) {
             Completion c[64];
-            const int n = m.file.wait(c, 64, -1);
+            const int n = m.wait_read(c, 64, -1);
             if (n == 0) break;
             for (int i = 0; i < n; ++i)
                 if (c[i].tag != DirectFile::WAKE_TAG) m.free_slots.push_back((uint32_t) c[i].tag);
         }
     }
-    m.file.close();
+    m.close_file();
+    m.use_uring = false;
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
     m.queue.clear();
@@ -427,7 +447,7 @@ void PleReader::close() {
     m.last_issue_us = m.last_read_us = 0;
 }
 
-bool PleReader::is_open() const { return impl_->file.is_open(); }
+bool PleReader::is_open() const { return impl_->file_is_open(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
@@ -557,7 +577,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         lk.unlock();
         if (has_jobs) {
             m.cv_work.notify_one();
-            m.file.wake();                         // in case the worker is blocked in the port
+            m.wake_read();                        // in case the worker is blocked in the port
         } else if (rearm) {
             m.cv_work.notify_one();                // the keep-alive had lapsed: start it again
         }

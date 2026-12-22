@@ -358,7 +358,7 @@ endforeach()
 if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the loop adapter entry points
   list(APPEND _kernel_files src/kernels/loop_adapter_stub.cpp)
 endif()
-strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
+strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp src/platform/io_uring_file.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
@@ -732,6 +732,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(ple_reader_test ${STRATA_ROOT}/src/ngram/ple_reader_test.cpp)
   target_link_libraries(ple_reader_test PRIVATE strata_kernels)
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+  add_executable(ple_io_uring_file_test ${STRATA_ROOT}/src/platform/io_uring_file_test.cpp)
+  target_link_libraries(ple_io_uring_file_test PRIVATE strata_kernels)
+  add_test(NAME ple_io_uring_file_test COMMAND ple_io_uring_file_test)
+  set_tests_properties(ple_io_uring_file_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
   # 0.1.31: the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
   # (no --selftest flag: it runs its checks by default), and the rewritten per-hit/grouped expert kernels vs the
   # previous ones, bitwise
