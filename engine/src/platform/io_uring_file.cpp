@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <linux/io_uring.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -20,7 +21,8 @@
 namespace strata::platform {
 #if defined(__linux__)
 struct IoUringFile::Impl {
-    int file_fd = -1, ring_fd = -1;
+    int file_fd = -1, ring_fd = -1, event_fd = -1;
+    bool eventfd_registered = false;
     uint64_t file_size = 0;
     void* sq_ring = MAP_FAILED;
     void* cq_ring = MAP_FAILED;
@@ -42,9 +44,13 @@ struct IoUringFile::Impl {
         }
         sq_ring = cq_ring = sqes_map = MAP_FAILED;
         sq_ring_size = cq_ring_size = sqes_size = 0;
+        if (ring_fd >= 0 && eventfd_registered)
+            (void) syscall(SYS_io_uring_register, ring_fd, IORING_UNREGISTER_EVENTFD, nullptr, 0u);
+        eventfd_registered = false;
         if (ring_fd >= 0) ::close(ring_fd);
+        if (event_fd >= 0) ::close(event_fd);
         if (file_fd >= 0) ::close(file_fd);
-        ring_fd = file_fd = -1;
+        ring_fd = file_fd = event_fd = -1;
         file_size = 0;
         single_map = false;
         sq_head = sq_tail = sq_mask = sq_entries = sq_array = nullptr;
@@ -56,6 +62,9 @@ struct IoUringFile::Impl {
         if (ring_fd < 0 || sq_head == nullptr) return;
         const unsigned head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
         const unsigned tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+        // A wake NOP is advisory: a full SQ already contains submitted work (normally reads),
+        // and their completions notify this worker through the registered eventfd. Dropping this
+        // redundant NOP therefore cannot strand the worker; it will wake for the in-flight CQE.
         if (tail - head >= *sq_entries) return;
         const unsigned index = tail & *sq_mask;
         io_uring_sqe& sqe = sqes[index];
@@ -77,7 +86,7 @@ bool IoUringFile::open(const std::string& path, uint32_t queue_depth, std::strin
     if (impl_ == nullptr) impl_ = new Impl;
     close();
 #if defined(__linux__)
-    if (queue_depth < 1 || queue_depth > 1024) { err = "IoUringFile: queue depth must be 2..1024"; return false; }
+    if (queue_depth < 2 || queue_depth > 1024) { err = "IoUringFile: queue depth must be 2..1024"; return false; }
     impl_->file_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (impl_->file_fd < 0) {
         err = "IoUringFile: cannot open " + path + ": " + std::strerror(errno);
@@ -98,6 +107,16 @@ bool IoUringFile::open(const std::string& path, uint32_t queue_depth, std::strin
         err = "IoUringFile: io_uring unavailable (io_uring_setup): " + std::string(std::strerror(e));
         impl_->release(); return false;
     }
+    impl_->event_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (impl_->event_fd < 0) {
+        err = "IoUringFile: cannot create completion eventfd: " + std::string(std::strerror(errno));
+        impl_->release(); return false;
+    }
+    if (syscall(SYS_io_uring_register, impl_->ring_fd, IORING_REGISTER_EVENTFD, &impl_->event_fd, 1u) < 0) {
+        err = "IoUringFile: cannot register completion eventfd: " + std::string(std::strerror(errno));
+        impl_->release(); return false;
+    }
+    impl_->eventfd_registered = true;
     impl_->sq_ring_size = params.sq_off.array + params.sq_entries * sizeof(unsigned);
     impl_->cq_ring_size = params.cq_off.cqes + params.cq_entries * sizeof(io_uring_cqe);
     impl_->sqes_size = params.sq_entries * sizeof(io_uring_sqe);
@@ -214,6 +233,17 @@ int IoUringFile::wait(Completion* out, int max, int timeout_ms) {
 #if defined(__linux__)
     if (!is_open() || out == nullptr || max <= 0) return 0;
     auto drain = [&]() {
+        // Clear the notification before sampling CQ tail. If a completion races with this
+        // read, either its CQE is included below or its eventfd count remains readable.
+        if (impl_->event_fd >= 0) {
+            uint64_t value = 0;
+            for (;;) {
+                const ssize_t n = ::read(impl_->event_fd, &value, sizeof(value));
+                if (n == static_cast<ssize_t>(sizeof(value))) continue;
+                if (n < 0 && errno == EINTR) continue;
+                break;  // nonblocking eventfd is empty (or unavailable)
+            }
+        }
         int count = 0;
         unsigned head = __atomic_load_n(impl_->cq_head, __ATOMIC_RELAXED);
         const unsigned tail = __atomic_load_n(impl_->cq_tail, __ATOMIC_ACQUIRE);
@@ -229,8 +259,10 @@ int IoUringFile::wait(Completion* out, int max, int timeout_ms) {
     int count = drain();
     if (count > 0 || timeout_ms == 0) return count;
     if (timeout_ms > 0) {
-        pollfd pfd {}; pfd.fd = impl_->ring_fd; pfd.events = POLLIN;
-        if (::poll(&pfd, 1, timeout_ms) <= 0) return 0;
+        pollfd pfd {}; pfd.fd = impl_->event_fd; pfd.events = POLLIN;
+        int rc;
+        do { rc = ::poll(&pfd, 1, timeout_ms); } while (rc < 0 && errno == EINTR);
+        if (rc <= 0) return 0;
     } else {
         const long rc = syscall(SYS_io_uring_enter, impl_->ring_fd, 0u, 1u, IORING_ENTER_GETEVENTS, nullptr, 0u);
         if (rc < 0 && errno != EINTR) return 0;
