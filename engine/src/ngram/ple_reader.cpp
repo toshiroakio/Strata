@@ -1,6 +1,7 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/io_uring_file.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
 #include <algorithm>
