@@ -11,7 +11,7 @@ name: Backend compile checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, "exp/v100-ple-io-uring"]
     paths:
       - .github/workflows/backends.yml
       - engine/CMakeLists.txt
