@@ -17852,6 +17852,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GLIMMER_SYCL_SPILLS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp",
+     "line": 685,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "33ce61becc",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "33ce61becc",
+   "last_date": "2026-12-21",
+   "status": "research",
+   "owner": "glimmer/sycl",
+   "note": "Glimmer SYCL AOT spill-audit switch: =1 prints per-kernel spill bytes at engine start (engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp:685). Diagnostic, not documented for users.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GLIMMER_SYCL_SPILLS_ALL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/sycl/glimmer_sycl_rt.dp.cpp",
+     "line": 561,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "33ce61becc",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "33ce61becc",
+   "last_date": "2026-12-21",
+   "status": "research",
+   "owner": "glimmer/sycl",
+   "note": "Companion to STRATA_GLIMMER_SYCL_SPILLS: the spill report also lists zero-spill kernels (engine/src/glimmer/sycl/glimmer_sycl_rt.dp.cpp:561). Diagnostic, not documented for users.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GRAPH_PRIO",
    "backends": [
     "cuda"
