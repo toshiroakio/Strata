@@ -57,7 +57,7 @@ This is a characterization, not an optimization promotion gate:
 
 1. Report how much the build-default path differs from the forced warp path on sm_70 for each stage and for the combined path. Use the per-iteration samples and distributions; do not reduce the report to an average.
 2. Report whether the build default selected thread-per-head or warp. The benchmark reports the environment inputs and expected selected dispatch. Arm B is deliberately override-unset, so the build configuration—not an explicit opt-in—decides.
-3. Require identical score fingerprints across A/B/B/A before describing the score outputs as bitwise identical. A mismatch is a correctness finding to investigate, not an acceptable speed/performance trade-off.
+3. Require identical fingerprints within each arm (A1=A2 and B1=B2); report A-vs-B differences and fingerprints as characterization, not failure, because reduction order can change low bits.
 4. Treat IDs and attention fingerprints as corroborating end-to-end checks; do not infer model-level quality or serving impact from this synthetic fixture.
 
 No V100 hardware runs are performed by this change: the lab host is under a production-load restriction. This method is intended to be run as written when the lab owner authorizes it. No q4lite serving default or production dispatcher is changed by this experiment.
