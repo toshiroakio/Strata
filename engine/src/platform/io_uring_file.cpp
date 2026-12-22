@@ -71,9 +71,10 @@ struct IoUringFile::Impl {
 #else
 struct IoUringFile::Impl {};
 #endif
-IoUringFile::IoUringFile() : impl_(new Impl) {}
+IoUringFile::IoUringFile() = default;
 IoUringFile::~IoUringFile() { close(); delete impl_; }
 bool IoUringFile::open(const std::string& path, uint32_t queue_depth, std::string& err) {
+    if (impl_ == nullptr) impl_ = new Impl;
     close();
 #if defined(__linux__)
     if (queue_depth < 1 || queue_depth > 1024) { err = "IoUringFile: queue depth must be 2..1024"; return false; }
