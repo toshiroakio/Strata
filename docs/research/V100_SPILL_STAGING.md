@@ -61,6 +61,7 @@ Branch: [test/v100-spill-staging](https://github.com/toshiroakio/Strata/tree/tes
 CI correction requested after review:
 - `94941e8dc65bd9b6b3dde47cffae187a1e4d598f` — restored the original CUDA 12.9 `60-real;61-real;70-real;86-real` row, retained q4_lite sm_70 as a separate additive row, restored default HIP geometry, and changed both CUDA binary cleanroom commands to `python3`.
 - `24b95b99a06eb6d9f32e74f25d02b4a388b48e42` — changed host source cleanroom to `python3`; run #10's log was checked and confirms the prior `python` command succeeded on the Ubuntu runner with `74 files ... 0 problem(s)`.
+- `eec8d876b047b1f57488329225094cf0bfee7ec6` — preserved the original CUDA matrix row while passing `flash_next` when the additive q4_lite row's optional geometry field is absent.
 
 Changed files:
 - `engine/include/strata/core/conversation_spill.hpp`
@@ -90,7 +91,7 @@ The staging backend workflow preserves the repository's original CUDA 12.9 matri
 - No real CUDA runtime execution, four-GPU layer-split session save/restore, eviction-under-RAM-pressure, clean QUIT/EOF/TERM, or crash/restart scenario has been run.
 - No SSD write/restore time, cold-prefill comparison, memory pressure or long-soak number is claimed.
 - No exact engine 0.1.84 source/build hash was supplied; the current branch source version is 0.1.88.1.
-- The full `python tools/check` suite has not been run on this branch. CUDA/HIP/SYCL/Metal compile results are separate from hardware correctness. Any failed backend job keeps this branch Draft until fixed or explicitly scoped out. The corrected workflows must complete a fresh run, including a Metal job that actually starts, before backend CI can be called green.
+- The full `python tools/check` suite has not been run on this branch. CUDA/HIP/SYCL/Metal compile results are separate from hardware correctness. Any failed backend job keeps this branch Draft until fixed or explicitly scoped out. The corrected workflows must complete a fresh run, including a Metal job that actually starts, before backend CI can be called green. The first rerun (#7) exposed a separate regression in the new optional geometry interpolation: the restored main CUDA row had no `matrix.geometry`, so CMake received an empty `STRATA_GEOMETRY=` and stopped during configure. Commit `eec8d876b047b1f57488329225094cf0bfee7ec6` now supplies the documented `flash_next` default when that optional matrix value is absent; rerun #8 is the validation for this correction.
 
 ## Required staging sequence before production consideration
 
