@@ -65,6 +65,7 @@ jobs:
       matrix:
         include:
           # the cuda12 package is the one for Pascal and Volta: sm_60 needs STRATA_EXPERIMENTAL_SM60 (tools/packaging/build_cuda_linux.sh)
+          - { cuda: '12.9', image: '12.9.1-devel-ubuntu24.04', archs: '60-real;61-real;70-real;86-real', sm60: 'ON' }
           - { cuda: '12.9 q4_lite sm_70', image: '12.9.1-devel-ubuntu24.04', archs: '70-real', sm60: 'ON', geometry: 'q4_lite' }
           - { cuda: '13.0', image: '13.0.2-devel-ubuntu24.04', archs: '75-real;86-real;120-real', sm60: 'OFF', geometry: 'flash_next' }
     steps:
@@ -92,8 +93,8 @@ jobs:
         run: cmake --build build --target strata -j "$(nproc)"
       - name: Cleanroom checks on the CUDA binary
         run: |
-          python tools/check_no_ggml.py build/strata
-          python tools/check_no_mmq.py build/strata
+          python3 tools/check_no_ggml.py build/strata
+          python3 tools/check_no_mmq.py build/strata
       - name: Cache statistics
         run: ccache -s | head -8
 
@@ -120,7 +121,6 @@ jobs:
         run: |
           /opt/rocm/llvm/bin/clang++ --version | head -1
           cmake -S engine --preset hip-compile -B build \
-            -DSTRATA_GEOMETRY=q4_lite \
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
       - name: Build strata
