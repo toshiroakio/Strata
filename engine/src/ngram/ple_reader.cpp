@@ -319,7 +319,7 @@ struct PleReader::Impl {
             if (!release_delayed()) return false;
             timeout_ms = 0;                        // keep polling the held completions
         }
-        const int n = file.wait(got, 64, timeout_ms);
+        const int n = wait_read(got, 64, timeout_ms);
         return process(got, n);
     }
 
@@ -346,7 +346,7 @@ struct PleReader::Impl {
             const int timeout = delayed.empty() ? -1 : 0;
             lk.unlock();
             Completion got[64];
-            const int n = file.wait(got, 64, timeout);
+            const int n = wait_read(got, 64, timeout);
             lk.lock();
             if (!process(got, n) && error.empty()) error = "PleReader: read failed";
             cv_done.notify_all();
@@ -576,7 +576,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         lk.unlock();
         if (has_jobs) {
             m.cv_work.notify_one();
-            m.file.wake();                         // in case the worker is blocked in the port
+            m.wake_read();                        // in case the worker is blocked in the port
         } else if (rearm) {
             m.cv_work.notify_one();                // the keep-alive had lapsed: start it again
         }
