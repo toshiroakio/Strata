@@ -79,7 +79,7 @@ GitHub Actions host run [#10](https://github.com/toshiroakio/Strata/actions/runs
 
 ### Backend builds
 
-The staging backend workflow adds a CUDA 12.9 / q4_lite / `70-real` build and q4_lite HIP compilation; it also runs the repository's existing CUDA 13, HIP, SYCL and Metal compile-only jobs. The workflow run is recorded here: [Backend compile checks](https://github.com/toshiroakio/Strata/actions/workflows/backends.yml). Final per-job outcomes must be read from its run record before claiming those builds passed.
+The staging backend workflow adds a CUDA 12.9 / q4_lite / `70-real` build and q4_lite HIP compilation; it also runs the repository's existing CUDA 13, HIP, SYCL and Metal compile-only jobs. The latest run is [#6](https://github.com/toshiroakio/Strata/actions/runs/51007381452), for commit `f51b874b249636080b8484ca8af2807e08daf04f`; it was queued/in progress when this report was last checked. No backend compile result is claimed until each job completes.
 
 ### Not run / requires target hardware
 
