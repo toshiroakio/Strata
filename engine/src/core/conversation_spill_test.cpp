@@ -596,6 +596,74 @@ int main() {
         restarted.close();
         fs::remove_all(quit_root, ec);
     }
+    {   // Four-stage persistent QUIT: the ordinary RAM cache protects pinned prefixes from eviction,
+        // but the process exit must still persist them and must bypass the normal disk-vs-prefill cost rule.
+        const fs::path four_root = root / "four-stage-quit";
+        const SessionFileIdentity four_id{0x7011, 0x7022};
+        auto four_stage_img = [](uint8_t fill) {
+            SavedConversation image;
+            image.live.ids = {7};
+            image.live.gdn.assign(1 << 16, fill);
+            image.cvec = true;
+            ConversationCheckpoint pin;
+            pin.ids = {7};
+            pin.pinned = true;
+            image.checkpoints.push_back(pin);
+            for (uint8_t stage = 1; stage < 4; ++stage) {
+                SavedConversation part;
+                part.live.ids = {7};
+                part.live.gdn.assign(1 << 16, (uint8_t) (fill + stage));
+                image.stage_images.push_back(std::move(part));
+            }
+            return image;
+        };
+
+        ConversationCache ram_cache(32 << 20, 4);
+        SavedConversation parked = four_stage_img(0x40);
+        const uint64_t parked_bytes = parked.bytes();
+        check(ram_cache.put(std::move(parked)), "four-stage QUIT: pinned conversation parks in RAM");
+        check(!ram_cache.evict_oldest() && ram_cache.size() == 1,
+              "four-stage QUIT: ordinary LRU eviction correctly retains a pinned shared prefix");
+
+        // A one-token conversation with a 4-stage snapshot is intentionally below the usual spill cost threshold.
+        SpillCost cost;
+        check(!cost.worth(1, parked_bytes), "four-stage QUIT: ordinary cost rule declines this short conversation");
+        check(cost.worth_or_force(1, parked_bytes, true),
+              "four-stage QUIT: persistent shutdown overrides the cost rule");
+
+        std::string four_error;
+        size_t four_adopted = 0;
+        ConversationSpill four_spill;
+        check(four_spill.open(four_root, 32 << 20, four_error, nullptr, &four_id, &four_adopted) &&
+              four_spill.persistent(), "four-stage QUIT: persistent spill folder opens");
+        SavedConversation draining = ram_cache.take(0);   // shutdown takes the entries that ordinary eviction protects
+        check(ram_cache.size() == 0 &&
+              four_spill.put(draining, four_id, four_error), "four-stage QUIT: pinned entry is written before exit");
+        const fs::path four_dir = four_spill.dir();
+        check(session_magic(four_dir / "conv-1.meta") == "SPM3" &&
+              fs::exists(four_dir / "conv-1.session") &&
+              fs::exists(four_dir / "conv-1.s1.session") &&
+              fs::exists(four_dir / "conv-1.s2.session") &&
+              fs::exists(four_dir / "conv-1.s3.session"),
+              "four-stage QUIT: SPM3 index and all four stage files are published");
+        four_spill.close();
+
+        ConversationSpill four_restart;
+        check(four_restart.open(four_root, 32 << 20, four_error, nullptr, &four_id, &four_adopted) &&
+              four_adopted == 1, "four-stage QUIT: pinned conversation is adopted after restart");
+        SavedConversation four_back;
+        const auto four_match = four_restart.best(std::vector<int32_t>{7, 8}, {}, true);
+        check(four_match.tokens == 1 &&
+              four_restart.take_serial(four_match.serial, four_id, {}, four_back, four_error) &&
+              four_back.stage_images.size() == 3 &&
+              four_back.live.gdn == std::vector<uint8_t>(1 << 16, 0x40) &&
+              four_back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 0x41) &&
+              four_back.stage_images[1].live.gdn == std::vector<uint8_t>(1 << 16, 0x42) &&
+              four_back.stage_images[2].live.gdn == std::vector<uint8_t>(1 << 16, 0x43),
+              "four-stage QUIT: restart restores every stage image byte for byte");
+        four_restart.close();
+        fs::remove_all(four_root, ec);
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
