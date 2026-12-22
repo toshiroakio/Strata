@@ -2,6 +2,7 @@ name: Fork engine build (q4_lite / CUDA 12 / sm_70)
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '**.md']
   workflow_dispatch:
     inputs:
       ref:          { description: 'git ref (пусто = текущий)', required: false, default: '' }
@@ -12,7 +13,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: fork-engine-build
+  group: fork-engine-build-${{ github.ref }}
   cancel-in-progress: false
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
