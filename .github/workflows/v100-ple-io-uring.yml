@@ -58,3 +58,7 @@ jobs:
           elif [ "$status" -ne 0 ]; then
             exit "$status"
           fi
+      - name: Compile PLE benchmark translation unit
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Wpedantic -I engine/include -c \
+            engine/src/ngram/ple_io_uring_bench.cpp -o build-io-uring-host/ple_io_uring_bench.o
