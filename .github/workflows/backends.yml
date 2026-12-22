@@ -90,6 +90,10 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata
         run: cmake --build build --target strata -j "$(nproc)"
+      - name: Cleanroom checks on the CUDA binary
+        run: |
+          python tools/check_no_ggml.py build/strata
+          python tools/check_no_mmq.py build/strata
       - name: Cache statistics
         run: ccache -s | head -8
 
