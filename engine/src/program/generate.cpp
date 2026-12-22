@@ -17108,6 +17108,7 @@ int main(int argc, char** argv) {
             }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
+        bool spill_force_on_shutdown = false;   // persistent QUIT must not discard the final RAM copy by the latency cost rule
         // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, the cost rule says it pays -
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
@@ -17116,7 +17117,7 @@ int main(int argc, char** argv) {
             const uint64_t bytes = (uint64_t) img.bytes();
             {
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
-                if (!spill_cost.worth(tokens, bytes)) {
+                if (!spill_cost.worth_or_force(tokens, bytes, spill_force_on_shutdown)) {
                     std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): reading them again "
                                          "(about %.0f ms here) costs less than the SSD round trip of %llu MiB (about %.0f ms)\n",
                                  (long long) tokens, why, spill_cost.reread_ms(tokens), (unsigned long long) (bytes >> 20),
@@ -31699,10 +31700,17 @@ int main(int argc, char** argv) {
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         if (spill.persistent() && spill_writer) {   // --conversation-spill-persist: every conversation goes to the SSD tier first
             const auto t0 = Clock::now();
+            spill_force_on_shutdown = true;   // clean persistence is not the ordinary eviction cost/benefit decision
             park_current(0);
-            while (conversations.evict_oldest()) {}   // (each through the evict sink to the background writer; pinned ones stay)
+            while (conversations.evict_oldest()) {}   // unpinned entries go through the background writer
             spill_writer->wait_idle();
             spill_reclaim();
+            // The RAM cache deliberately protects pinned shared prefixes from ordinary eviction. At process exit
+            // there is no future in-memory borrower, so take and write those remaining entries too (including stage_images).
+            while (conversations.size() != 0) {
+                auto image = conversations.take(0);
+                (void) spill_write(image, "retained in RAM at persistent shutdown");
+            }
             std::fprintf(stderr, "strata serve: conversation cache: saved for the next start in %.1f s; on SSD %zu, %llu MiB\n",
                          std::chrono::duration<double>(Clock::now() - t0).count(), spill.size(),
                          (unsigned long long) (spill.bytes() >> 20));
