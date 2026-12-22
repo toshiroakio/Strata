@@ -18,6 +18,7 @@ namespace strata::ngram {
 
 using platform::Completion;
 using platform::DirectFile;
+using platform::IoUringFile;
 using platform::now_us;
 
 double ReaderStats::percentile(double q) const {
