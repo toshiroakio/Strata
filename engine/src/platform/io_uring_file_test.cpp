@@ -38,11 +38,14 @@ int main() {
     }
     strata::platform::Completion completion[4];
     const int n = file.wait(completion, 4, -1);
-    const bool ok = n == 1 && completion[0].tag == 17 && completion[0].ok &&
-                    completion[0].bytes == 4096 && std::memcmp(buffer, expected.data(), 4096) == 0;
+    const bool read_ok = n == 1 && completion[0].tag == 17 && completion[0].ok &&
+                         completion[0].bytes == 4096 && std::memcmp(buffer, expected.data(), 4096) == 0;
+    file.wake();
+    const int wake_n = file.wait(completion, 4, -1);
+    const bool wake_ok = wake_n == 1 && completion[0].tag == strata::platform::DirectFile::WAKE_TAG;
     std::free(buffer); file.close();
-    if (!ok) {
-        std::fprintf(stderr, "io_uring read did not return expected bytes (n=%d)\n", n);
+    if (!read_ok || !wake_ok) {
+        std::fprintf(stderr, "io_uring read/wake mismatch (read_n=%d wake_n=%d)\n", n, wake_n);
         return 1;
     }
     return 0;
