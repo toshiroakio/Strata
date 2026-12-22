@@ -2,7 +2,7 @@
 
 ## Scope and compatibility boundary
 
-This is a source-level comparison of the non-kernel ideas in alesha-pro/Strata with the current Strata fork. The reference project's public README identifies its primary optimization target as Ampere SM 8.6 consumer GPUs. Its SM 8.6 CUDA kernels and launch policies are not transferred. This report evaluates architecture, serving policy and numerical guardrails only.
+This is a source-level comparison of the non-kernel ideas in alesha-pro/Strata with the current Strata fork. The inspected external snapshot is main at a325d86520a8b5ea5f3861cd6490a9301c77fc9b. The fork baseline is main at 42ead96c338ba41565c5e4e6aca5a086f3aa94d7. The reference project's public README identifies its primary optimization target as Ampere SM 8.6 consumer GPUs. Its SM 8.6 CUDA kernels and launch policies are not transferred. This report evaluates architecture, serving policy and numerical guardrails only.
 
 No performance result from the RTX 3090 / SM 8.6 setup is treated as a V100 result. No production dispatch, default or kernel was changed. The existing V100 INT8 KV investigation is compared in place and is not duplicated.
 
@@ -11,7 +11,7 @@ No performance result from the RTX 3090 / SM 8.6 setup is treated as a V100 resu
 | Topic | What the reference argues | Existing fork coverage | Decision |
 |---|---|---|---|
 | INT8 KV | INT8 KV supports long context with an optimized read path | Dedicated V100 read-path microbenchmark and direct INT8 decode exist | Do not duplicate; preserve benchmark scope and use it as baseline |
-| GDN FP32 guardrail | Do not store recurrent state below FP32 without a quality suite | q4_lite V100 path uses FP32; separate Halo fast path has an explicit BF16-state opt-in | Record a policy guardrail; do not change defaults or remove the guarded Halo option |
+| GDN FP32 guardrail | Do not store recurrent state below FP32 without a quality suite | ordinary q4_lite path uses FP32; Halo fast mode has a BF16-state sub-switch enabled by default within that hardware-specific mode | Record the V100 guardrail and document the existing Halo-only exception; do not change defaults here |
 | Multi-GPU DFlash2 layer split | Defer DFlash2 tap forwarding across layer-split stages | The fork already has a tap planner and async stage-to-head forwarding plan | No new implementation; verify hardware/pack applicability separately |
 | Slot-aware routing | Pick the replica by cache reuse and in-flight load | Replica router and per-engine slot chooser already use content overlap and current slot state | Preserve the current policy and the tests rejecting client cache-key routing |
 
@@ -59,10 +59,10 @@ Adopt the following guardrail as documentation and review policy:
 1. q4_lite / V100 recurrent state remains FP32 by default. Do not change the default state storage type in this task.
 2. Do not introduce FP16 or BF16 recurrent-state storage for V100 or another backend without a quality suite covering long contexts and multiple consecutive prefill chunks.
 3. Keep mixed-precision compute (for example, lower-precision operands with FP32 accumulation) conceptually separate from lower-precision recurrent-state storage.
-4. Keep any existing hardware-specific BF16-state path explicitly gated. Do not silently generalize it to Volta or make it a default.
+4. Keep the existing BF16-state path fenced to Halo fast mode. Its sub-switch is currently enabled by default when Halo fast mode is active; record this as an existing Halo-specific exception. Do not generalize it to Volta or another backend without separate quality evidence.
 5. Quality evidence must include an FP32 control, repeat/noise controls, perplexity on a representative corpus, token/answer checks, and recurrent-state comparisons at chunk boundaries. Reuse the repository's existing GDN numerical tolerances where applicable; do not invent a looser threshold for a new path.
 
-Decision: record the guardrail in this research report only. No GDN code or defaults are changed. This protects the regular q4_lite/V100 path while leaving the separately gated Halo implementation intact.
+Decision: record the guardrail in this research report only. No GDN code or defaults are changed. This protects the ordinary q4_lite/V100 path while explicitly retaining the existing Halo-only BF16 exception. Whether the Halo BF16-state path itself has sufficient current quality evidence remains an open question; this task does not remove or re-default it.
 
 ## 3. Multi-GPU DFlash2 layer split
 
@@ -116,9 +116,11 @@ Decision: no prototype and no routing-policy change. Preserve the current tests 
 ## Sources inspected
 
 ### External reference
-- [alesha-pro/Strata README](https://github.com/alesha-pro/Strata/blob/main/README.md)
-- [GDN prompt-path contract](https://github.com/alesha-pro/Strata/blob/main/docs/GDN_CONTRACT.md)
-- [Replica routing implementation](https://github.com/alesha-pro/Strata/blob/main/terminal/serve/replicas.py)
+- Snapshot: [alesha-pro/Strata at a325d865](https://github.com/alesha-pro/Strata/tree/a325d86520a8b5ea5f3861cd6490a9301c77fc9b)
+- [README and stated SM 8.6 scope / GDN quality conclusion](https://github.com/alesha-pro/Strata/blob/a325d86520a8b5ea5f3861cd6490a9301c77fc9b/README.md)
+- [GDN prompt-path contract](https://github.com/alesha-pro/Strata/blob/a325d86520a8b5ea5f3861cd6490a9301c77fc9b/docs/GDN_CONTRACT.md)
+- [Replica routing implementation](https://github.com/alesha-pro/Strata/blob/a325d86520a8b5ea5f3861cd6490a9301c77fc9b/terminal/serve/replicas.py)
+- [Slot-routing tests](https://github.com/alesha-pro/Strata/blob/a325d86520a8b5ea5f3861cd6490a9301c77fc9b/terminal/serve/test_inkling_slot_routing.py)
 
 ### Fork mechanisms reviewed
 - docs/bench-results/2026-10-03-v100-kv-int8-read
