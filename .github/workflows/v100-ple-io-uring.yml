@@ -1,0 +1,60 @@
+name: V100 PLE io_uring host checks
+
+on:
+  push:
+    branches: [exp/v100-ple-io-uring]
+    paths:
+      - .github/workflows/v100-ple-io-uring.yml
+      - engine/include/strata/platform/io_uring_file.hpp
+      - engine/src/platform/io_uring_file.cpp
+      - engine/src/platform/io_uring_file_test.cpp
+      - engine/src/ngram/ple_reader.cpp
+      - engine/src/ngram/ple_reader.hpp
+      - engine/src/kernels/ngram.cpp
+      - engine/include/strata/kernels/ngram.hpp
+      - engine/src/program/generate.cpp
+      - engine/cmake/strata_gpu_engine.cmake
+      - engine/sycl/CMakeLists.txt
+      - engine/metal/CMakeLists.txt
+      - tools/check_no_ggml.py
+  pull_request:
+    paths:
+      - .github/workflows/v100-ple-io-uring.yml
+      - engine/src/platform/io_uring_file.cpp
+      - engine/src/platform/io_uring_file_test.cpp
+      - engine/src/ngram/ple_reader.cpp
+      - engine/src/program/generate.cpp
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: io_uring host-only checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python source cleanroom scan
+        run: python3 tools/check_no_ggml.py --sources
+      - name: Compile io_uring platform test
+        run: |
+          mkdir -p build-io-uring-host
+          c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread -I engine/include \
+            engine/src/platform/io_uring_file.cpp engine/src/platform/io_uring_file_test.cpp \
+            -o build-io-uring-host/io_uring_file_test
+      - name: Run io_uring smoke test
+        shell: bash
+        run: |
+          set +e
+          ./build-io-uring-host/io_uring_file_test
+          status=$?
+          set -e
+          if [ "$status" -eq 77 ]; then
+            echo "io_uring unavailable in this runner; test skipped by design"
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
