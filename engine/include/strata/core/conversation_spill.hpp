@@ -161,6 +161,11 @@ struct SpillCost {
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    // A clean persistent shutdown is different from ordinary eviction: retaining the last RAM copy is pointless
+    // because this process is exiting, so the latency admission rule must not discard a conversation then.
+    bool worth_or_force(int64_t tokens, uint64_t bytes, bool force) const {
+        return force || worth(tokens, bytes);
+    }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the
