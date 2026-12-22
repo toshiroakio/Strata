@@ -1,4 +1,7 @@
 // Linux io_uring PLE reader, implemented against the kernel UAPI without liburing.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "strata/platform/io_uring_file.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -190,10 +193,13 @@ bool IoUringFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_
     sqe.user_data = tag;
     impl_->sq_array[index] = index;
     __atomic_store_n(impl_->sq_tail, tail + 1, __ATOMIC_RELEASE);
-    if (syscall(SYS_io_uring_enter, impl_->ring_fd, 1u, 0u, 0u, nullptr, 0u) <= 0) {
+    const long submitted = syscall(SYS_io_uring_enter, impl_->ring_fd, 1u, 0u, 0u, nullptr, 0u);
+    if (submitted <= 0) {
         const int e = errno;
         __atomic_store_n(impl_->sq_tail, tail, __ATOMIC_RELEASE);
-        err = "IoUringFile: io_uring_enter submit failed: " + std::string(std::strerror(e));
+        err = submitted < 0
+            ? "IoUringFile: io_uring_enter submit failed: " + std::string(std::strerror(e))
+            : "IoUringFile: io_uring_enter submitted no request";
         return false;
     }
     return true;
