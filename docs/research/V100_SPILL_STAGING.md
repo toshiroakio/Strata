@@ -56,7 +56,11 @@ Branch: [test/v100-spill-staging](https://github.com/toshiroakio/Strata/tree/tes
 - `1f1dc039828df2fb417c704a066cf6427cd7cb97` — four-stage pinned SPM3 shutdown/restart regression test.
 - `4a342ddacadd5849d782eaa094bb37ccec9d087a` — stage branch host CI trigger and source cleanroom job.
 - `ed26984b686c68b4530b7641ced0408e46efbe4a` — backend compile workflow adds CUDA 12.9 q4_lite sm_70 configuration.
-- `adf00d298e0f2bb8394b387a59555e92a04dddbe` — also compile q4_lite geometry in HIP job.
+- `adf00d298e0f2bb8394b387a59555e92a04dddbe` — initial q4_lite HIP experiment; superseded by the CI correction below, which restores the default HIP geometry.
+
+CI correction requested after review:
+- `94941e8dc65bd9b6b3dde47cffae187a1e4d598f` — restored the original CUDA 12.9 `60-real;61-real;70-real;86-real` row, retained q4_lite sm_70 as a separate additive row, restored default HIP geometry, and changed both CUDA binary cleanroom commands to `python3`.
+- `24b95b99a06eb6d9f32e74f25d02b4a388b48e42` — changed host source cleanroom to `python3`; run #10's log was checked and confirms the prior `python` command succeeded on the Ubuntu runner with `74 files ... 0 problem(s)`.
 
 Changed files:
 - `engine/include/strata/core/conversation_spill.hpp`
@@ -69,8 +73,7 @@ Changed files:
 
 ### Passed
 
-GitHub Actions host run [#10](https://github.com/toshiroakio/Strata/actions/runs/51006299669) on the feature branch completed all six independent jobs successfully:
-- cleanroom `python tools/check_no_ggml.py --sources`;
+GitHub Actions host run [#10](https://github.com/toshiroakio/Strata/actions/runs/51006299669) on the feature branch completed all six independent jobs successfully. Its cleanroom job log confirms the exact command `python tools/check_no_ggml.py --sources` ran and reported `74 files carry provenance wording, 0 problem(s)`:
 - standard spill host test: **187 checks, 0 failed**;
 - Loop-format spill host test (`STRATA_WITH_LOOP`): **190 checks, 0 failed**;
 - CMake CPU-only `conversation_spill_test`: **CTest 1/1 passed**;
@@ -79,7 +82,7 @@ GitHub Actions host run [#10](https://github.com/toshiroakio/Strata/actions/runs
 
 ### Backend builds
 
-The staging backend workflow adds a CUDA 12.9 / q4_lite / `70-real` build and q4_lite HIP compilation; it also runs the repository's existing CUDA 13, HIP, SYCL and Metal compile-only jobs. The latest run is [#6](https://github.com/toshiroakio/Strata/actions/runs/51007381452), for commit `f51b874b249636080b8484ca8af2807e08daf04f`; it was queued/in progress when this report was last checked. No backend compile result is claimed until each job completes.
+The staging backend workflow preserves the repository's original CUDA 12.9 matrix (`60-real;61-real;70-real;86-real`) and adds a separate CUDA 12.9 / q4_lite / `70-real` build. The default HIP geometry is preserved. The previous [run #6](https://github.com/toshiroakio/Strata/actions/runs/51007381452) shows both CUDA builds completed, but both binary cleanroom steps failed with `python: not found` (exit 127); HIP and SYCL succeeded, while Metal was cancelled by GitHub runner capacity. These are CI-layer outcomes, not compile failures. The follow-up commits below switch the CUDA checks to `python3`, restore the default CUDA/HIP matrix, and make the host cleanroom command `python3`.
 
 ### Not run / requires target hardware
 
@@ -87,7 +90,7 @@ The staging backend workflow adds a CUDA 12.9 / q4_lite / `70-real` build and q4
 - No real CUDA runtime execution, four-GPU layer-split session save/restore, eviction-under-RAM-pressure, clean QUIT/EOF/TERM, or crash/restart scenario has been run.
 - No SSD write/restore time, cold-prefill comparison, memory pressure or long-soak number is claimed.
 - No exact engine 0.1.84 source/build hash was supplied; the current branch source version is 0.1.88.1.
-- The full `python tools/check` suite has not been run on this branch. CUDA/HIP/SYCL/Metal compile results are separate from hardware correctness. Any failed backend job keeps this branch Draft until fixed or explicitly scoped out.
+- The full `python tools/check` suite has not been run on this branch. CUDA/HIP/SYCL/Metal compile results are separate from hardware correctness. Any failed backend job keeps this branch Draft until fixed or explicitly scoped out. The corrected workflows must complete a fresh run, including a Metal job that actually starts, before backend CI can be called green.
 
 ## Required staging sequence before production consideration
 
