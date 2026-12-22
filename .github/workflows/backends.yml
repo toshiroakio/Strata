@@ -87,7 +87,7 @@ jobs:
           nvcc --version | tail -2
           cmake -S engine --preset cuda-compile -B build \
             "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" -DSTRATA_EXPERIMENTAL_SM60=${{ matrix.sm60 }} \
-            -DSTRATA_GEOMETRY=${{ matrix.geometry || 'flash_next' }} \\
+            -DSTRATA_GEOMETRY=${{ matrix.geometry || 'flash_next' }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata
         run: cmake --build build --target strata -j "$(nproc)"
