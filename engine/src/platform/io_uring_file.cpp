@@ -73,7 +73,7 @@ IoUringFile::~IoUringFile() { close(); delete impl_; }
 bool IoUringFile::open(const std::string& path, uint32_t queue_depth, std::string& err) {
     close();
 #if defined(__linux__)
-    if (queue_depth < 2 || queue_depth > 1024) { err = "IoUringFile: queue depth must be 2..1024"; return false; }
+    if (queue_depth < 1 || queue_depth > 1024) { err = "IoUringFile: queue depth must be 2..1024"; return false; }
     impl_->file_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (impl_->file_fd < 0) {
         err = "IoUringFile: cannot open " + path + ": " + std::strerror(errno);
