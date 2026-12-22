@@ -116,6 +116,7 @@ jobs:
         run: |
           /opt/rocm/llvm/bin/clang++ --version | head -1
           cmake -S engine --preset hip-compile -B build \
+            -DSTRATA_GEOMETRY=q4_lite \
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
       - name: Build strata
