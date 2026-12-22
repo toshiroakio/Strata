@@ -2,7 +2,7 @@ name: Strata V100 host-only checks
 
 on:
   push:
-    branches: [strata-v100-lab]
+    branches: [strata-v100-lab, "test/v100-spill-staging"]
     paths:
       - "engine/CMakeLists.txt"
       - "engine/cmake/**"
@@ -27,6 +27,14 @@ permissions:
   contents: read
 
 jobs:
+  cleanroom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Strata source cleanroom rules
+        run: python tools/check_no_ggml.py --sources
+
   spill-host:
     runs-on: ubuntu-latest
     timeout-minutes: 10
