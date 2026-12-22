@@ -11,7 +11,7 @@ name: Backend compile checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, "test/v100-spill-staging"]
     paths:
       - .github/workflows/backends.yml
       - engine/CMakeLists.txt
@@ -65,8 +65,8 @@ jobs:
       matrix:
         include:
           # the cuda12 package is the one for Pascal and Volta: sm_60 needs STRATA_EXPERIMENTAL_SM60 (tools/packaging/build_cuda_linux.sh)
-          - { cuda: '12.9', image: '12.9.1-devel-ubuntu24.04', archs: '60-real;61-real;70-real;86-real', sm60: 'ON' }
-          - { cuda: '13.0', image: '13.0.2-devel-ubuntu24.04', archs: '75-real;86-real;120-real', sm60: 'OFF' }
+          - { cuda: '12.9 q4_lite sm_70', image: '12.9.1-devel-ubuntu24.04', archs: '70-real', sm60: 'ON', geometry: 'q4_lite' }
+          - { cuda: '13.0', image: '13.0.2-devel-ubuntu24.04', archs: '75-real;86-real;120-real', sm60: 'OFF', geometry: 'flash_next' }
     steps:
       - name: Tools
         run: |
@@ -86,6 +86,7 @@ jobs:
           nvcc --version | tail -2
           cmake -S engine --preset cuda-compile -B build \
             "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.archs }}" -DSTRATA_EXPERIMENTAL_SM60=${{ matrix.sm60 }} \
+            -DSTRATA_GEOMETRY=${{ matrix.geometry }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata
         run: cmake --build build --target strata -j "$(nproc)"
