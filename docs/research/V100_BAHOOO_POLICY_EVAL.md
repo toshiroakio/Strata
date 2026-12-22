@@ -6,16 +6,16 @@ This is an architecture and policy review of the public branch of bahooo22/Strat
 
 No external CUDA kernel, launch geometry, architecture-specific dispatch, or measured speedup is transferred or treated as a V100 result. The review below separates portable host-side policy ideas from GPU implementation details.
 
-The external repository uses names such as KV type selection and a per-layer q36 pinned arena. The names BlockPool/GlobalPolicy and ScorerIndexer are not present as exact public symbols in the inspected branch; those two items are evaluated as architectural descriptions, with the interpretation stated explicitly.
+The inspected public branch contains exact implementations of BlockPool, GlobalPolicy and ScorerIndexer (in addition to a separate SYCL IndexPool). They are distinct pieces: BlockPool owns generic block residency and eviction, GlobalPolicy tracks per-(layer, expert) heat, and ScorerIndexer uses a trained logistic model to rank candidate blocks. They are assessed below by their actual source contracts, not inferred from their names.
 
 ## Executive assessment
 
 | Idea | Relevance to q4_lite / 4×V100 | What the fork already has | Recommendation |
 |---|---|---|---|
 | KV type policy | Useful as a policy layer; format quality and V100 path must be measured | Capacity elasticity is present; automatic type step-down is limited to the Halo-specific radix path | Keep explicit format selection; do not introduce automatic per-layer type changes in this task |
-| BlockPool / GlobalPolicy | Conceptually useful, but high overlap | A shared chunk source already coordinates expert residency and KV growth | Do not add a second allocator until a measured resource conflict remains |
+| BlockPool / GlobalPolicy | Partially applicable as an expert-level policy; not a drop-in allocator | q4_lite has an expert/KV ChunkPool contract, static expert ranking and a separate LRU path, but no generic BlockPool/heat policy | Do not add another allocator; consider a low-overhead heat policy only after measuring a 4×V100 eviction gap |
 | Disk-backed expert LRU | Highly relevant as a memory tier, but substantially covered | q4_elastic already has an SSD tier, an expert staging ring and adaptive placement | No prototype; document differences and test the existing tier on the target workload |
-| ScorerIndexer | Potentially useful only if index scoring is a measured bottleneck | Radix prefix cache and KV arena are not a scorer/indexer | Do not port the SYCL/XMX implementation; defer a generic design until a workload justifies it |
+| ScorerIndexer | Host-side learned prefetch/eviction ranker; potentially useful if cache misses are policy-limited | q4_tier provides static profile/rank placement and BwMoeLru provides recency-based LRU; no learned request-conditioned scorer was found | Do not add a scorer without V100 traffic labels and a demonstrated win over existing ranking |
 | q36 per-layer arena | Conditional fallback for pinned-memory allocation limits | q4_elastic already uses a pinned host arena, segmented pinned complements and a pinned SSD ring | Keep as a fallback idea only if whole-arena pinning demonstrably fails on the target host |
 
 ## 1. KV type policy
@@ -44,29 +44,35 @@ Decision: no code prototype. Keep format selection explicit and defaults unchang
 
 ## 2. BlockPool / GlobalPolicy
 
-### Interpretation of the idea
+### What the reference does
 
-The exact names BlockPool and GlobalPolicy were not found as public symbols in the inspected external branch. I interpret the proposal as a common block allocator plus a global policy that decides which consumer should own scarce physical memory (for example, KV, expert weights, scratch and staging).
+The reference has both named components, plus a third, separate scoring component:
+
+- BlockPool is a server-level residency table for canonical block keys. A slot records its key, engine slot index, last-use tick, hit/miss/heat counters and pinned status. With no scorer it evicts the coldest unpinned resident by last_used; with an attached scorer it asks for an ascending predicted-hit eviction order. BlockPoolProvider is the adapter contract through which an engine supplies load/unload operations.
+- GlobalPolicy is a separate vector-backed policy over the global (layer, expert) key space. Prefill increments per-key prompt counters; decode accumulates heat and periodically decays it. Its victim ranks a new candidate against resident experts by heat and last-use position, while choose identifies a sufficiently hot miss that may be preloaded asynchronously in a later stage.
+- BlockPool and GlobalPolicy should not be collapsed into one component: the former owns residency metadata and supports an optional scorer; the latter is a lightweight heuristic for expert popularity over the global key space.
 
 ### What the fork already has
 
 The q4_lite elastic path already contains a meaningful shared resource contract:
 
-- ElasticExperts is a ChunkPool, ExpertStager and ExpertTracker.
-- KvElastic has one virtual range per KV pool and obtains physical chunks through the ChunkPool interface.
-- When the context grows, KV can consume free device chunks and then take chunks from the expert tier. The expert tier first moves the affected expert data to its pinned host home before yielding the device chunks.
-- When KV shrinks, its chunks are handed back to the expert tier, which can restore hot experts.
+- ElasticExperts implements ChunkPool, ExpertStager and ExpertTracker.
+- KvElastic has one virtual range per KV pool and obtains physical chunks through the expert ChunkPool interface.
+- When context grows, KV can consume free device chunks and then take chunks from the expert tier. The expert tier provides a pinned host home for affected expert data before yielding device chunks.
+- When KV shrinks, its chunks are handed back to the expert tier, which can restore experts.
 - The VMM ranges keep their virtual addresses stable, which is important for captured graph pointers.
 
-This is already global coordination between the two most significant q4_lite memory consumers. It is not a universal scheduler for every scratch buffer, every GPU in a layer split, and every request.
+This covers **cross-resource ownership between expert VRAM and KV capacity**, but it is not a general block allocator or a global scheduler across scratch, staging, every GPU in a layer split and every request.
+
+For expert placement, q4_tier already orders (layer, expert) entries from the model's activation profile/rank map (falling back to expert order). This is a static start-time placement signal. Separately, BwMoeLru is an in-graph, recency-based LRU staging path for its Blackwell-targeted configuration; it is not the V100 runtime's general global policy.
 
 The separate StrixRadixPagedArena is a Halo-specific physical KV page pool with a freelist and prefix sharing. It is not a replacement for the q4_lite ChunkPool contract on V100.
 
 ### Applicability and decision
 
-A higher-level policy could eventually arbitrate across multiple GPUs or additional resource classes, but introducing a second global allocator now would duplicate ownership rules and increase the risk of unstable residency, graph pointer invalidation, and cross-stage resource contention.
+A heat-based expert policy could complement the current static placement and recency LRU if the target workload demonstrates that they evict the wrong experts. But an additional BlockPool would duplicate residency ownership. It would also need to preserve the existing chunk hand-off rules, graph-stable VMM addresses, pinning lifetime and layer-dispatch slot ownership.
 
-Decision: no prototype. Treat ChunkPool + ElasticExperts + KvElastic as the existing baseline. Revisit only when measurements identify a concrete case where the current expert/KV exchange cannot satisfy a request or causes avoidable churn.
+Decision: no prototype. Keep ChunkPool + ElasticExperts + KvElastic as the resource-ownership baseline, and keep q4_tier / existing LRU behavior unchanged. Revisit a GlobalPolicy-style heat score only after collecting per-(layer, expert) hit/miss/last-use data on the intended 4×V100 workload and comparing candidate eviction choices against the current profile/recency policy.
 
 ## 3. Disk-backed expert LRU
 
@@ -97,19 +103,29 @@ Decision: no prototype. For 4×V100, validate the existing SSD tier and pinned-r
 
 ### What the reference does
 
-The exact ScorerIndexer name was not found in the inspected public branch. The closest concrete implementation is an IndexPool in the SYCL tree. It separates score computation from candidate selection and contains Intel XMX-specific score paths plus a multi-pass radix top-K selection path. Its optimized scoring variants depend on Intel subgroup/XMX facilities, not CUDA SM 7.0.
+The external branch contains the exact ScorerIndexer class. It is a host-side adapter around a trained LogisticScorer:
+
+- It consumes StatsProvider data (hit/miss counts, heat and last-use information) over a canonical global key layer * n_expert + expert.
+- Its five normalized features are layer, expert ID, heat, request type (decode/prefill/verify) and position in the context.
+- rank_next orders candidate keys by descending predicted P(hit) for sparse reads; evict_order orders resident keys by ascending P(hit) so low-probability blocks are evicted first.
+- It loads a versioned weights file produced by a training flow. With no weights, all scores are 0.5 and stable input order is retained as a fallback.
+
+This ScorerIndexer is separate from the external SYCL IndexPool in sy_indexer.h, which scores sparse attention keys and uses Intel XMX/radix selection. The latter is not the expert-cache ScorerIndexer and its XMX implementation is not a V100 candidate.
 
 ### What the fork already has
 
-The q4_radix_arena header is not a ScorerIndexer analogue. It implements a Halo-specific paged KV arena, a constant-time freelist for physical pages, reference counts and a radix prefix cache for shared 64-token KV pages. That is a page-allocation and prefix-deduplication mechanism, not a learned scorer or generic top-K indexer.
+The fork does not have a learned, request-conditioned expert hit predictor in the reviewed q4_lite path. It does have two simpler signals:
 
-The q4_lite attention and routing code already contains its own selection and dispatch logic. No evidence from the inspected adjacent mechanisms shows that the Intel IndexPool implementation can be dropped into the V100 path.
+- q4_tier ranks all (layer, expert) pairs from the model's activation profile/rank map when constructing the initial VRAM prefix.
+- BwMoeLru maintains dynamic recency stamps and chooses cold LRU victims for its separate Blackwell-oriented in-graph staging path.
+
+The q4_radix_arena.hpp header is not a ScorerIndexer analogue. It implements a Halo-specific paged KV arena, a constant-time freelist for physical pages, reference counts and a radix prefix cache for shared 64-token KV pages. That is page allocation and prefix deduplication, not learned expert prefetch scoring.
 
 ### Applicability and decision
 
-The abstract separation of score production from top-K/index selection is portable. The actual SYCL/XMX code is not. A CUDA rewrite would need a separate algorithm, Volta-compatible launch design, parity tests and a demonstrated bottleneck in the relevant q4_lite request path.
+The scoring abstraction is portable because the logistic model and indexer are host-side C++ with no CUDA dependency. However, the reference's usefulness depends on reliable traffic labels and a ranking objective that predicts the next request's expert reuse. Its weights are trained on the reference server's own traffic; they are not validated for q4_lite or a 4×V100 workload.
 
-Decision: no prototype. Do not port XMX code or claim that the KV radix page cache covers this workload. Re-open only with a profiler trace showing scoring/selection is a material bottleneck on V100.
+Decision: no prototype. The idea is worth a later controlled experiment only if q4_lite's static profile plus LRU demonstrably leave avoidable misses. Such a study needs per-(layer, expert) hit/miss/heat records, a time-separated training/validation split, and a comparison against the current placement/LRU policy. Do not port the separate SYCL/XMX IndexPool or put a learned scorer inside a captured CUDA graph.
 
 ## 5. q36 per-layer arena
 
@@ -140,11 +156,15 @@ Decision: no prototype. First capture the existing pin allocation outcomes on th
 ## Sources inspected
 
 ### External reference
-- bahooo22/Strata-3060Ti: [local notes and feature history](https://github.com/bahooo22/Strata-3060Ti/blob/main/LOCAL.en.md)
-- [Disk-backed expert pool](https://github.com/bahooo22/Strata-3060Ti/blob/main/engine/src/nemochonk/engine/disk_experts.hpp)
-- [SYCL IndexPool scoring and radix selection](https://github.com/bahooo22/Strata-3060Ti/blob/main/engine/src/hy4flash/sycl/sy_indexer.h)
-- [q36 profiling and pinned-arena discussion](https://github.com/bahooo22/Strata-3060Ti/blob/main/docs/profile-q36.md)
-- [KV format and memory notes](https://github.com/bahooo22/Strata-3060Ti/blob/main/docs/KVA.md)
+- External source snapshot: [bahooo22/Strata-3060Ti at f249f581](https://github.com/bahooo22/Strata-3060Ti/tree/f249f581c2675efae02914ed41314472be10e6fc)
+- [KV policy](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/terminal/strata_control/kv_policy.py)
+- [BlockPool](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/engine/include/strata/core/block_pool.hpp)
+- [GlobalPolicy](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/engine/include/strata/core/live_policy.hpp)
+- [ScorerIndexer](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/engine/include/strata/core/scorer_indexer.hpp) and [LogisticScorer](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/engine/include/strata/core/block_scorer.hpp)
+- [Disk-backed expert pool](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/engine/src/nemochonk/engine/disk_experts.hpp)
+- [Separate SYCL sparse-attention IndexPool](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/engine/src/hy4flash/sycl/sy_indexer.h)
+- [q36 profiling and pinned-arena notes](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/docs/profile-q36.md)
+- [KV format and memory notes](https://github.com/bahooo22/Strata-3060Ti/blob/f249f581c2675efae02914ed41314472be10e6fc/docs/KVA.md)
 
 ### Fork mechanisms reviewed
 - engine/src/q4lite/q4_elastic.hpp and q4_elastic.cu
