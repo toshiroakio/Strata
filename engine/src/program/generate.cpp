@@ -7542,7 +7542,7 @@ int main(int argc, char** argv) {
             std::string dev;
             if (!under_wddm() && on_rotational_disk(o.ple_gguf, dev) == 1)   // (WSL's virtual disk says rotational)
                 std::fprintf(stderr, "strata generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
-                                     "--ple-io direct reads it at random and can stall a prompt for minutes (#605). "
+                                     "--ple-io direct/uring issues random unbuffered reads and can stall a prompt for minutes (#605). "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
                                      "recommended\n", o.ple_gguf.c_str(), dev.c_str());
         }
