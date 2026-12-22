@@ -538,6 +538,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
   target_include_directories(qsa_query_rows_test PRIVATE include)
   add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+  # Compile-time reference for the existing #1825 thread-per-head layout; static_assert-only, including Release builds.
+  add_executable(qsa_live_blocks_host_test tests/prefill/qsa_live_blocks_host_test.cpp)
+  target_include_directories(qsa_live_blocks_host_test PRIVATE include)
+  add_test(NAME qsa_live_blocks_host_test COMMAND qsa_live_blocks_host_test)
   # Qwen4-35B-A3B Phase 1 (PRs 1.1-1.5) standalone logic verification suite (no GPU).
   add_executable(test_q4_phase1_logic tests/qwen4/test_q4_phase1_logic.cpp)
   target_include_directories(test_q4_phase1_logic PRIVATE include)
