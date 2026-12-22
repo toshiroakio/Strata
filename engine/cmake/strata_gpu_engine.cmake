@@ -107,7 +107,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/r9700_suffix_sam.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
-                          src/platform/direct_file.cpp)
+                          src/platform/direct_file.cpp
+                          src/platform/io_uring_file.cpp)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
@@ -1421,6 +1422,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(ple_reader_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+  add_executable(ple_io_uring_file_test src/platform/io_uring_file_test.cpp)
+  target_include_directories(ple_io_uring_file_test PRIVATE include)
+  target_link_libraries(ple_io_uring_file_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME ple_io_uring_file_test COMMAND ple_io_uring_file_test)
+  set_tests_properties(ple_io_uring_file_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
+  add_executable(ple_io_uring_bench EXCLUDE_FROM_ALL src/ngram/ple_io_uring_bench.cpp)
+  target_include_directories(ple_io_uring_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(ple_io_uring_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+
 
   # #3602: the same reader under load - several clients, a tiny row cache, one in-flight slot, injected delays, rows on
   # every page phase, late-writer checks, the reader after a failed read. CPU and a temp file only; 77 = no direct reads here.
