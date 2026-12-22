@@ -2,7 +2,7 @@
 
 ## Scope and compatibility boundary
 
-This is an architecture and policy review of the public branch of bahooo22/Strata-3060Ti against the current Strata fork. The reference project documents its CUDA work on an RTX 3060 Ti 8 GB / Windows setup. That does not establish support or numerical parity on Volta (SM 7.0), much less on a four-V100 deployment.
+This is an architecture and policy review of the public branch of bahooo22/Strata-3060Ti against the current Strata fork. The reference project documents its CUDA work on an RTX 3060 Ti 8 GB / Windows setup. That does not establish support or numerical parity on Volta (SM 7.0), much less on a four-V100 deployment. The fork-side source snapshot reviewed for this report is main at 42ead96c338ba41565c5e4e6aca5a086f3aa94d7.
 
 No external CUDA kernel, launch geometry, architecture-specific dispatch, or measured speedup is transferred or treated as a V100 result. The review below separates portable host-side policy ideas from GPU implementation details.
 
