@@ -1,0 +1,80 @@
+From 8047ec0b2b4142bf832a88a19d6b3939a6f2332d Mon Sep 17 00:00:00 2001
+From: toshiroakio <16118339+toshiroakio@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:02:37 +0300
+Subject: [PATCH] kernels: fix the 0.2.38-merge link breaks for CUDA
+ sm_60/61/70 and SYCL
+
+Two undefined-reference link failures came in with the upstream 0.2.38
+merge (dcdffb052): definitions gated more narrowly than their callers.
+
+CUDA (q4_lite, ARCHS 60;61;70): the W8A8 repack kernels are defined inside
+`#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80` (dense_i8_tc.cu:6755,
+upstream dcdffb052 same line), but STRATA_DENSE_I8_SM80 is 0 in every
+device pass below sm_75 (macro at :65-69), while the host launchers in
+dense_i8_tc_w8a8_prepare (:7085, :7087) reference them unconditionally.
+The sm_60/61/70 device passes emitted no repack_q8_0_to_row_w8a8_kernel /
+repack_q6_k_to_row_w8a8_kernel and the final link failed. Fix: drop the
+arch gate from the definition block, following the pattern already used by
+dense_q8_0_tc_prefill_sm80_kernel (:1622-1629: the kernel is always
+defined, the body self-guards). The TC kernel body already self-guards to
+sm_80+ (:6872, void-cast #else at :7008) and the two repack kernels are
+portable (ld_fp16_b2, __shfl_xor_sync, plain math), so every device pass
+compiles them. sm_70 runtime behaviour is unchanged: the launchers keep
+their own STRATA_DENSE_I8_SM80 guards, dense_i8_tc_w8a8_prepare refuses
+ComputeCapabilityMajor < 8 (:7058), and the W8A8 path additionally needs
+STRATA_VERIFY_W8A8=1.
+
+SYCL (default geometry, no -DSTRATA_GEOMETRY=q4_lite): ExpertCache::
+slot_capacity is declared unconditionally (expert_cache.hpp:204) and
+defined unconditionally in the CUDA core (engine/src/core/
+expert_cache.cpp:838), but the SYCL definition sat inside
+`#if defined(STRATA_HAVE_Q4S)` (engine/sycl/src/core/expert_cache.cpp:
+1031, upstream dcdffb052). The borrow-tracking fast path in
+engine/sycl/src/program/generate.cpp:12877 calls it outside any Q4S
+block, so the link failed with undefined reference to
+ExpertCache::slot_capacity(int) const. Fix: move the definition above the
+guard; it only reads slots_ and the header-inline slot_room()
+(expert_cache.hpp:259), both always available.
+
+No algorithm changes; build-compatibility only.
+---
+ engine/src/kernels/cuda/dense_i8_tc.cu | 2 +-
+ engine/sycl/src/core/expert_cache.cpp  | 4 +++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/dense_i8_tc.cu b/engine/src/kernels/cuda/dense_i8_tc.cu
+index 11af2ba0b..6e73217fc 100644
+--- a/engine/src/kernels/cuda/dense_i8_tc.cu
++++ b/engine/src/kernels/cuda/dense_i8_tc.cu
+@@ -6752,7 +6752,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
+ #endif
+ }
+ 
+-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
++#if !defined(__HIPCC__)   // the kernels below are always defined on CUDA (the launchers name them on every arch, as at dense_q8_0_tc_prefill_sm80_kernel); the TC body self-guards to sm_80+ and the repack kernels are portable, so gating the definitions behind STRATA_DENSE_I8_SM80 left sm_60/61/70 device passes without the symbols the host stubs reference
+ namespace {
+ // ---- Row-Scaled W8A8 Dense Trunk Verify (mma.sync.m16n8k32, zero inner-loop scale multiplies, cp.async.cg + PDL) ----
+ __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
+diff --git a/engine/sycl/src/core/expert_cache.cpp b/engine/sycl/src/core/expert_cache.cpp
+index 151fe9130..8b8d95409 100644
+--- a/engine/sycl/src/core/expert_cache.cpp
++++ b/engine/sycl/src/core/expert_cache.cpp
+@@ -1028,12 +1028,14 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
+     return base_ + (size_t) slot * (size_t) blob_;
+ }
+ 
+-#if defined(STRATA_HAVE_Q4S)
++// Unconditional, like the header declaration (expert_cache.hpp) and the CUDA definition: the borrow-tracking
++// fast path in program/generate.cpp calls slot_capacity outside any STRATA_HAVE_Q4S block.
+ size_t ExpertCache::slot_capacity(int32_t slot) const {
+     if (slot < 0 || slot >= slots_) return 0;
+     return (size_t) slot_room(slot);
+ }
+ 
++#if defined(STRATA_HAVE_Q4S)
+ bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err, void* stream) try {
+     if (first_lent_slot < 0 || first_lent_slot >= slots_) return true;
+     uint8_t* dst = device_slot(first_lent_slot);
+-- 
+2.47.3
+
