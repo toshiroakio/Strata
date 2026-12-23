@@ -45,10 +45,10 @@ def is_glimmer_exe(exe) -> bool:
 def is_glimmer_model_path(path) -> bool:
     if _mk.is_muse_model_path(path):
         return True
-    p = Path(str(path or ""))
-    name = p.name.lower()
-    if name in ("2.5.gguf", "2.75.gguf", "3.0.gguf", "3.25.gguf"):
-        parent = p.parent.name.lower()
+    # Split on either separator (muse_kind._base): a Windows path read on Linux, or the other way round
+    parts = [p for p in str(path or "").replace("\\", "/").split("/") if p]
+    if parts and parts[-1].lower() in ("2.5.gguf", "2.75.gguf", "3.0.gguf", "3.25.gguf"):
+        parent = parts[-2].lower() if len(parts) > 1 else ""
         return any(tok in parent for tok in ("glimmer", "muse", "gsq"))
     return False
 
