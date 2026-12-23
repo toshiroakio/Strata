@@ -1252,19 +1252,36 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    const bool direct = impl_->mode == PleIo::Direct;
+    if ((!direct && impl_->data == nullptr) ||
+        impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES ||
+        n_tokens > (std::numeric_limits<size_t>::max)() / PLE_N_HEADS) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (n != 0 && (rows == nullptr || out == nullptr ||
+        n > (std::numeric_limits<size_t>::max)() / PLE_ROW_BYTES)) return false;
+
+    if (direct && n != 0) {
+        std::string err;
+        const auto ticket = impl_->reader.issue(rows, n, out);
+        if (!impl_->reader.collect(ticket, err)) {
+            std::memset(out, 0, n * PLE_ROW_BYTES);
+            return false;
+        }
+    }
+
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
-            // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
-            // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
+            // A row past the table is +0.0f: IQ4_NL needs scale 0 and code 8
+            // in every nibble; all-zero codes would decode as -0.0f on device.
             for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
                 uint8_t* blk = o + (size_t) b * 18;
                 std::memset(blk, 0, 2);
                 std::memset(blk + 2, 0x88, 16);
             }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        } else if (!direct) {
+            std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        }
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
@@ -1390,18 +1407,46 @@ void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32
 
 bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
+    const bool direct = impl_->mode == PleIo::Direct;
+    if ((!direct && impl_->data == nullptr) ||
+        impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0 ||
+        n_tokens > (std::numeric_limits<size_t>::max)() / PLE_N_HEADS) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
+    if (n != 0 && (rows == nullptr || out == nullptr ||
+        n > (std::numeric_limits<size_t>::max)() / PLE_ROW_BYTES_Q8_0)) return false;
+    if (direct && n != 0) {
+        std::string err;
+        const auto ticket = impl_->reader.issue(rows, n, out);
+        if (!impl_->reader.collect(ticket, err)) {
+            std::memset(out, 0, n * PLE_ROW_BYTES_Q8_0);
+            return false;
+        }
+    } else if (!direct) {
+        copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
+    }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
     return true;
 }
 
 bool PleTable::gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
+    const bool direct = impl_->mode == PleIo::Direct;
+    if ((!direct && impl_->data == nullptr) ||
+        impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16 ||
+        n_tokens > (std::numeric_limits<size_t>::max)() / PLE_N_HEADS) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
+    if (n != 0 && (rows == nullptr || out == nullptr ||
+        n > (std::numeric_limits<size_t>::max)() / PLE_ROW_BYTES_BF16)) return false;
+    if (direct && n != 0) {
+        std::string err;
+        const auto ticket = impl_->reader.issue(rows, n, out);
+        if (!impl_->reader.collect(ticket, err)) {
+            std::memset(out, 0, n * PLE_ROW_BYTES_BF16);
+            return false;
+        }
+    } else if (!direct) {
+        copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
+    }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_BF16;
     return true;
 }
