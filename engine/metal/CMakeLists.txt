@@ -121,7 +121,7 @@ set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${STRATA_ROOT}/src/hy4flash_gguf/geometry.cpp ${STRATA_ROOT}/src/hy4flash_gguf/engram.cpp
   ${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp ${STRATA_ROOT}/src/hy4flash_gguf/sampler.cpp
   ${STRATA_ROOT}/src/kernels/ngram.cpp ${STRATA_ROOT}/src/ngram/ple_reader.cpp
-  ${STRATA_ROOT}/src/platform/direct_file.cpp ${STRATA_ROOT}/src/platform/memory.cpp
+  ${STRATA_ROOT}/src/ngram/ple_multiroot_reader.cpp ${STRATA_ROOT}/src/platform/direct_file.cpp ${STRATA_ROOT}/src/platform/memory.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/stream.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/dispatch.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/model.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/experts.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/engram.cpp
@@ -225,7 +225,8 @@ set(STRATA_METAL_HOST_SOURCES
   ${S}/core/conversation_snapshot.cpp ${S}/core/conversation_state.cpp ${S}/core/conversation_memory.cpp
   ${S}/core/peer_experts.cpp ${S}/core/arch_defaults.cpp ${S}/core/vmm.cpp ${S}/core/conversation_file.cpp
   ${S}/core/shared_kv_pool.cpp ${S}/core/cpu_moe_pool.cpp
-  ${S}/kernels/ngram.cpp ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
+  ${S}/kernels/ngram.cpp ${S}/ngram/ple_reader.cpp ${S}/ngram/ple_multiroot_reader.cpp
+  ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
   ${S}/prefill/prefill.cpp ${S}/prefill/moe_fp8_mxf_tc_absent.cpp
   ${S}/spec/suffix_drafter.cpp ${S}/spec/pack_bpe_codec.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
