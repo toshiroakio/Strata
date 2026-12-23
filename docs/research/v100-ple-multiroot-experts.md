@@ -32,6 +32,14 @@ Coverage result: direct reads and bounded row caching already existed; upstream 
 
 The SSH-form git ls-remote command could not be run from this environment because outbound DNS/network access to GitHub was unavailable; the live GitHub API refs/heads/main endpoint was used for the same ref check. No local checkout or merge/rebase was performed.
 
+Additional integration-point comparison outside the five requested grep roots:
+
+- engine/src/kernels/ngram.cpp changed in upstream 0.2.40 only to add mapped-page prefetch for raw Q8_0/BF16 gathers (prefetch_raw_rows and its two call sites). It does not change PleReader, the Direct ticket path, row-cache ownership, or a root/shard concept. The multi-root PR also changes these raw-gather methods to route Direct reads through the mux. At PR merge, preserve upstream's mapped-path prefetch calls while retaining the new Direct branch; this is a same-file integration point, not an upstream multi-root implementation.
+- engine/src/core/expert_source.cpp changed only its Windows WDDM pinned-host-memory budget/default and cudaHostAllocPortable flags. No disk-backed expert source, per-root lookup, placement, eviction, or spill API was added; the fixed expert placement planner remains independent.
+- Upstream also changed engine/CMakeLists.txt and engine/metal/CMakeLists.txt for DSV41 build/test sources. The new reader source and its test additions touch the Metal CMake file too, so merge-time CMake reconciliation must preserve both sets of sources/tests.
+
+
+
 ## Step 1 — manifest and multi-root PLE reader
 
 ### Manifest v1
