@@ -270,6 +270,13 @@ target_link_libraries(metal_shared_kv_gate_test PRIVATE strata_metal_host)
 add_test(NAME metal_shared_kv_gate COMMAND metal_shared_kv_gate_test)
 set_tests_properties(metal_shared_kv_gate PROPERTIES ENVIRONMENT "STRATA_SHARED_KV_POOL=1")
 
+# Host-only PLE multi-root manifest, placement and ticket-accounting checks.
+add_executable(ple_multiroot_test ${S}/ngram/ple_multiroot_test.cpp)
+target_compile_features(ple_multiroot_test PRIVATE cxx_std_17)
+target_link_libraries(ple_multiroot_test PRIVATE strata_metal_host)
+add_test(NAME ple_multiroot_test COMMAND ple_multiroot_test)
+set_tests_properties(ple_multiroot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
 add_library(strata_metal_kernels STATIC ${STRATA_METAL_ENGINE_SOURCES})
 target_include_directories(strata_metal_kernels PRIVATE src ${STRATA_ROOT}/third_party/ggml)
 target_compile_definitions(strata_metal_kernels PRIVATE

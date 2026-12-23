@@ -607,6 +607,13 @@ target_link_libraries(b70_xmx_parity PRIVATE strata_kernels)
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
+  # Host-only PLE multi-root manifest, placement and direct-I/O ticket accounting.
+  add_executable(ple_multiroot_test ${STRATA_ROOT}/src/ngram/ple_multiroot_test.cpp)
+  target_include_directories(ple_multiroot_test PRIVATE ${STRATA_ROOT}/include)
+  target_compile_features(ple_multiroot_test PRIVATE cxx_std_17)
+  target_link_libraries(ple_multiroot_test PRIVATE strata_kernels)
+  add_test(NAME ple_multiroot_test COMMAND ple_multiroot_test)
+  set_tests_properties(ple_multiroot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
   add_executable(kq_group_test src/prefill/kq_group_test.cpp)
