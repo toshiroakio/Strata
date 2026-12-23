@@ -152,6 +152,9 @@ int main() {
     broken.shards[1].first_row = 15;
     std::string ignored;
     CHECK(!mr::serialize(broken, ignored, err), "overlapping row ranges must be rejected");
+    broken = parsed;
+    broken.shards[1].byte_offset = 1;
+    CHECK(!mr::serialize(broken, ignored, err), "unaligned direct-I/O shard offsets must be rejected");
 
     std::string tampered = serialized;
     const std::string needle = "\"model_sha256\":\"";

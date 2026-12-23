@@ -163,6 +163,20 @@ bool PleMultiRootReader::open(const std::string& manifest_path, uint64_t expecte
             return false;
         }
 
+        const uint64_t extent_end = shards[i].byte_offset + shards[i].byte_length;
+        if (extent_end > (std::numeric_limits<uint64_t>::max)() - (PAGE - 1)) {
+            err = "PLE multi-root reader: shard aligned extent overflows";
+            for (auto& item : fresh) item->reader->close();
+            return false;
+        }
+        const uint64_t padded_end = ((extent_end + PAGE - 1) / PAGE) * PAGE;
+        const uint64_t physical_size = std::filesystem::file_size(canonical_file, ec);
+        if (ec || physical_size < padded_end) {
+            err = "PLE multi-root reader: shard file is not padded to the final direct-I/O page";
+            for (auto& item : fresh) item->reader->close();
+            return false;
+        }
+
         auto root = std::make_unique<Impl::RootState>();
         root->id = shards[i].root_id;
         root->first_row = shards[i].first_row;

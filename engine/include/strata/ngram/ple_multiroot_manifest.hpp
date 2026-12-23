@@ -18,6 +18,8 @@
 
 namespace strata::ngram::multiroot {
 
+inline constexpr uint64_t kDirectIoPageBytes = 4096;
+
 struct Root {
     uint64_t id = 0;
     std::string identity;      // canonical, stable identity; hashed into id
@@ -246,6 +248,8 @@ inline bool validate_fields(const Manifest& manifest, std::string& err) {
         if (shard.byte_length != want_bytes ||
             shard.byte_offset > (std::numeric_limits<uint64_t>::max)() - shard.byte_length)
             return fail(err, "PLE multi-root manifest: byte extent does not match row_count * row_bytes");
+        if (shard.byte_offset % kDirectIoPageBytes != 0)
+            return fail(err, "PLE multi-root manifest: shard byte_offset must be 4096-byte aligned for direct I/O");
         if (!hex_string(shard.sha256, 64))
             return fail(err, "PLE multi-root manifest: each shard needs a 64-character SHA-256");
         const auto root = std::find_if(manifest.roots.begin(), manifest.roots.end(),
