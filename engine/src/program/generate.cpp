@@ -322,6 +322,7 @@ void dense_take_back();
 #include <thread>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -657,6 +658,24 @@ const bool crash_bt_installed = [] {
 }  // namespace
 #endif
 
+// Shared CUDA/HIP bounded device drain used by conversation parking and exchange.
+// Keep the waiting host bounded: if the device cannot drain, the caller must terminate
+// rather than reclaim memory while GPU work may still be using it.
+bool device_sync_within(int dev, int ms) {
+    struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
+    auto sh = std::make_shared<Shared>();
+    std::thread([sh, dev] {
+        const bool ok = cudaSetDevice(dev) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+        std::lock_guard<std::mutex> lk(sh->mu);
+        sh->done = true;
+        sh->ok = ok;
+        sh->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> lk(sh->mu);
+    sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
+    return sh->done && sh->ok;
+}
+
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 // EXIT (kfd_quiet.hpp), integrated gfx11 under Linux only: SIGTERM / SIGINT / SIGHUP no longer end the process with kernels in flight
 // and the arena registered (the kernel's exit then evicts busy queues: reset 45 on p2006).  The handler only writes the signal's
@@ -679,23 +698,6 @@ void handler(int sig) {
     g_count = g_count + 1;
     const unsigned char b = (unsigned char) sig;
     (void) !write(g_pipe[1], &b, 1);
-}
-
-// A device-wide sync can itself wait forever on a verifier spin kernel. Keep the caller bounded;
-// on timeout the caller must stop the engine rather than reclaim memory under live GPU work.
-bool device_sync_within(int dev, int ms) {
-    struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
-    auto sh = std::make_shared<Shared>();
-    std::thread([sh, dev] {
-        const bool ok = cudaSetDevice(dev) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
-        std::lock_guard<std::mutex> lk(sh->mu);
-        sh->done = true;
-        sh->ok = ok;
-        sh->cv.notify_all();
-    }).detach();
-    std::unique_lock<std::mutex> lk(sh->mu);
-    sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
-    return sh->done && sh->ok;
 }
 
 [[noreturn]] void stop_and_end(int sig) {
@@ -18907,10 +18909,10 @@ int main(int argc, char** argv) {
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
             if (segpool != nullptr || ckpt_pool.on()) {
-                if (!device_sync_within(g_dev, 5000)) {
+                if (!device_sync_within(primary_device, 5000)) {
                     std::fprintf(stderr, "strata serve: conversation cache: GPU did not drain within 5 s before parking; stopping rather than reclaiming live memory\n");
                     std::fflush(stderr);
-                    stop_and_end(SIGABRT);
+                    std::abort();
                 }
             }
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
@@ -19213,7 +19215,7 @@ int main(int argc, char** argv) {
                     if (!device_sync_within(st->dev, 5000)) {
                         std::fprintf(stderr, "strata serve: conversation cache: stage %zu GPU did not drain within 5 s before parking; stopping the engine\n", k);
                         std::fflush(stderr);
-                        stop_and_end(SIGABRT);
+                        std::abort();
                     }
 #ifdef STRATA_WITH_LOOP
                     const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
@@ -28463,10 +28465,10 @@ int main(int argc, char** argv) {
                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
                             use_mtp ? &mtp.kv_state() : nullptr, swap_block_bytes, err)) {
                         // As in park_source, quiesce device work before reclaiming either pool.
-                        if (!device_sync_within(g_dev, 5000)) {
+                        if (!device_sync_within(primary_device, 5000)) {
                             std::fprintf(stderr, "strata serve: GPU did not drain within 5 s before conversation exchange; stopping the engine\n");
                             std::fflush(stderr);
-                            stop_and_end(SIGABRT);
+                            std::abort();
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         auto admit = [&](uint64_t additional) {
