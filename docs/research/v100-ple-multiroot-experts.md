@@ -77,7 +77,73 @@ Both variables are required to activate the new path. When STRATA_PLE_MULTIROOT 
 
 The GGUF file is still parsed for tensor name, format and row geometry. In multi-root mode the source tensor bytes are read from the manifest shards, so the original GGUF tensor-extent check is skipped; manifest geometry must match the parsed model geometry. This is intentionally opt-in and should only be used with a matching shard set.
 
-Host tests are registered in engine/cmake/strata_gpu_engine.cmake as ple_multiroot_test. The test uses synthetic padded files and covers manifest round trip/deterministic serialization, manifest tampering, overlap rejection, placement remapping, same-page coalescing, a shard boundary, root-change refusal while a ticket is live, error draining and successful reads after an injected error.
+Host tests are registered in engine/cmake/strata_gpu_engine.cmake (CUDA/HIP), engine/metal/CMakeLists.txt (Metal), and engine/sycl/CMakeLists.txt (when STRATA_SYCL_PARITY is enabled). The reader source is linked into CUDA/HIP, Metal, SYCL and the standalone q4lite_core. The test uses synthetic padded files and covers manifest round trip/deterministic serialization, manifest tampering, overlap and unaligned-offset rejection, placement remapping, same-page coalescing, a shard boundary, root-change refusal while a ticket is live, error draining and successful reads after an injected error.
+
+Run the test explicitly on each configured backend build tree:
+
+    cmake --build build --target ple_multiroot_test
+    ctest --test-dir build --output-on-failure -R '^ple_multiroot_test
+
+Validation snapshot (2026-12-23): CI run 51278194000 built the SYCL oneAPI 2026.1 strata target successfully at intermediate head 5abfac2a; CUDA 12.9/13.0 and HIP were still in progress, and Metal was queued when last checked. Run 51278193965 completed Cleanroom check_no_ggml --sources successfully (73 files, zero findings) at that same intermediate head. No CI job has yet reported compilation or execution of ple_multiroot_test itself, and the final raw-gather and Step 0 documentation commits are newer than that CI head. tools/check_no_mmq.py was not run because it requires a built binary/library path and no suitable binary artifact was available.
+
+## Step 2 — fixed expert placement, conflict analysis and measurement method
+
+### Fixed placement and migration plan
+
+engine/include/strata/core/fixed_root_placement.hpp provides host-only rendezvous placement with separate page and expert key domains. A root ID is a stable hash of a canonical identity string, rather than a transient device index or enumeration order. plan_expert_migrations returns the exact (layer, expert, from_root, to_root) delta between two root sets.
+
+The minimal-movement rule is:
+
+- adding a root moves only experts for which the new root becomes the rendezvous winner; experts remaining owned by an old root do not move;
+- removing a root moves only experts previously owned by the removed root;
+- storage migration is a copy/verify/publish/reclaim transaction. The old copy must remain authoritative until the new bytes are verified and the new placement manifest is committed.
+
+Important boundary: this is a placement and migration planner, not a production expert file loader. The current FileExpertSource / Q4sExpertSource load from their existing single backing file/section, and ExpertCache admits and replaces VRAM slots but does not manage disk-root placement. No production expert load, eviction or spill code was changed. Thus the default spill path is unchanged, but production expert movement across roots is not implemented by this batch.
+
+### Residency and row-cache conflict table
+
+| Existing subsystem | Existing responsibility | Multi-root interaction / invariant |
+|---|---|---|
+| ple_residency.hpp | Whole-table RAM admission and headroom decision | The new reader does not change the aggregate table byte count or call a second residency admission. Each root's row cache is a slice of the existing configured total. |
+| PleReader row cache | Bounded LRU cache for rows of one file | Each global row belongs to exactly one validated shard; a row is looked up only in its owning root's cache. Child cache capacities sum to the configured parent capacity. Closing a root releases only its own cache. |
+| ExpertCache::admit/replace | VRAM slot selection and explicit replacement | Disk placement is not a VRAM eviction. The planner emits a storage move only; it does not call admit, replace or source release. There is no second eviction path in this prototype. |
+| FileExpertSource / Q4sExpertSource | Read blobs from the current single backing file/section; optional RAM/PCIe tiers | Not multi-root aware yet. Do not publish a new expert root map to production until a multi-root source can open, verify, load and recover each expert by that map. |
+| Spill / recovery | Existing source-specific fallback and current spill defaults | Unchanged. A future implementation must keep the old root copy until destination copy + checksum + manifest publication all succeed, then reclaim old storage. |
+
+For a root-set change, the future loader must: stop new submissions to affected roots; drain outstanding reads/tickets; calculate migration deltas; copy affected expert blobs; verify destination bytes; atomically publish the new manifest; then reclaim the old copy. On failure it keeps the old manifest and old source bytes. This ordering avoids residency/placement disagreement and double eviction.
+
+### 4×V100 ABBA run method — not run
+
+The executable harness is docs/research/v100-ple-multiroot-run.sh. Supply the exact production command after --; it executes three separate-process ABBA cycles (A=existing default, B=multi-root). It records per-process RSS/high-water RSS, minor/major faults, CPU and context switches, GPU nvidia-smi dmon samples, stdout/stderr and the PLE I/O report (including per-root counts when available). Preserve identical model files, prompt corpus, context, batch, top-k, PLE format, executable, CPU affinity/quota, GPU clocks and warm/cold device state across arms.
+
+For each arm, retain:
+- RSS and peak RSS during load, prefill and decode; major/minor faults and context switches;
+- per-root reads/bytes/cache statistics, plus read latency p50/p95/p99 from the engine's PLE I/O report;
+- prefill tokens/s and phase timing; decode tokens/s and p50/p95/p99 inter-token latency;
+- CPU utilization, I/O wait, GPU utilization, VRAM and thermal/power state;
+- quality checks on the identical evaluation set: KLD and top-1 agreement between A and B.
+
+Use at least three ABBA cycles, report all individual runs and median/dispersion, and predeclare the accepted noise/regression band before looking at results. Reject any correctness difference, missing/duplicate row, O_DIRECT alignment failure, ticket leak, root-map drift, unexplained RSS/fault growth or p95 regression outside that band. Hardware runs are the owner's responsibility and were not performed here.
+
+## Known limitations and open questions
+
+1. Per-shard SHA-256 is present in the format but not physically re-computed by the runtime. Who owns the trusted packer/verification step, and should runtime verification be optional or mandatory?
+2. The model SHA and the root's real filesystem/device identity are not checked against the manifest at PleTable::open; discovery must supply and verify those identities before production.
+3. Manifest v1 permits one shard per root. Decide whether future layouts need multiple shard files per root and a root-scoped multi-file reader.
+4. Production FileExpertSource / Q4sExpertSource integration for expert load/evict/spill remains open. The current migration planner is not the loader.
+5. The host test target is registered in CUDA/HIP, Metal and SYCL CMake branches (the SYCL registration is gated by STRATA_SYCL_PARITY). It is not a standalone CPU-only library yet; splitting that build graph can be considered later.
+6. No 4×V100, ABBA, KLD/top-1, RSS/fault/p95 or production-load runs were performed.
+
+## Decisions
+
+- Keep multi-root I/O strictly opt-in; unset flags preserve current single-root behaviour.
+- Keep existing PleReader as the per-root direct I/O implementation; do not duplicate O_DIRECT, cache or ticket machinery.
+- Do not change production GPU dispatch, ple_residency, ExpertCache, or spill defaults in this batch.
+- Keep clean-room implementation independent of kinoyu code; no source was copied.
+- Leave hardware verification and the eventual production expert-source migration to the owner/stage window.
+
+
+Use the corresponding build directory for Metal or SYCL (for SYCL configure with STRATA_SYCL_PARITY=ON). The test returns 77, which CTest reports as skipped, when the filesystem does not support the required direct-I/O mode.
 
 Not yet verified in this environment: the host target has been added but no compiler/test process has yet reported success. CI is the authoritative compile/test check. tools/check_no_ggml.py --sources and tools/check_no_mmq.py must be checked on the current head; their results are reported separately from the source audit.
 
