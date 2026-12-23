@@ -2193,9 +2193,12 @@ MemSample mem_sample() {
 }
 
 // the stage the watchdog names: "<where> <detail>", and the prompt chunk a batched read is in (#251)
-// #1407: the file tier's activity as the OS counts it (Linux: major page faults and bytes read from storage). The #29
-// watchdog treats a growing count as "the step is slow, not stuck": a prompt layer whose experts are re-read from the
-// pack (low RAM, mmap experts) can take minutes while the heartbeat stands still. Zero where unavailable.
+// #1407: the file tier's activity as the OS counts it (Linux: major page faults, and bytes read AND written from
+// storage). The #29 watchdog treats a growing count as "the step is slow, not stuck": a prompt layer whose experts
+// are re-read from the pack (low RAM, mmap experts) can take minutes while the heartbeat stands still.  write_bytes
+// counts too: a park spilling its snapshot to the SSD tier, or the kernel swapping this process's dirty pages out,
+// advances write_bytes while advancing neither majflt nor read_bytes, and ignoring it left a legitimately slow
+// write-bound park to be stopped as "no progress" while it was still making progress. Zero where unavailable.
 static uint64_t file_tier_activity() {
 #if defined(__linux__)
     uint64_t total = 0;
@@ -2215,16 +2218,17 @@ static uint64_t file_tier_activity() {
         while (std::fgets(line, sizeof(line), f) != nullptr) {
             unsigned long long v = 0;
             if (std::sscanf(line, "read_bytes: %llu", &v) == 1) total += v >> 20;   // MiB
+            else if (std::sscanf(line, "write_bytes: %llu", &v) == 1) total += v >> 20;   // MiB
         }
         std::fclose(f);
     }
     return total;
 #elif defined(_WIN32)
     // #1984 #1971: Windows had no measure here, so a prompt waiting on mapped-file page-ins never got the I/O allowance.
-    // Bytes read (MiB) plus page faults / 8 (Windows counts soft faults too; a stuck engine makes almost none).
+    // Bytes read AND written (MiB) plus page faults / 8 (Windows counts soft faults too; a stuck engine makes almost none).
     uint64_t total = 0;
     IO_COUNTERS io{};
-    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += io.ReadTransferCount >> 20;
+    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += (io.ReadTransferCount + io.WriteTransferCount) >> 20;
     PROCESS_MEMORY_COUNTERS pmc{};
     // >> 3, not >> 6: a host that pages hard reads from the pagefile at ~200 faults a second (#2049: 190/s, one
     // thread waiting on one page at a time), which at >> 6 is 3 a second and never counted as busy
