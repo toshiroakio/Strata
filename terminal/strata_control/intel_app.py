@@ -173,6 +173,8 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
         return nemochonk_family.backend_shipped("sycl")
     if kind == "glimmer":
         from strata_control import glimmer_family
+        if not plat.startswith("linux") and not plat.startswith("win"):
+            return False                                    # a Mac runs Glimmer on Metal: the Intel Arc route is Linux and Windows only (0.2.38)
         return glimmer_family.backend_shipped("sycl")
     if plat.startswith("linux"):
         return True
