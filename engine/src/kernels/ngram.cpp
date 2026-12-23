@@ -6,6 +6,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
+#include "strata/ngram/ple_multiroot_reader.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
@@ -366,6 +367,105 @@ std::string ple_format_list() {
 
 static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
 
+namespace {
+
+// Multiplex the unchanged single-file reader with an opt-in manifest-driven reader.
+// Tickets keep their originating backend so every submitted child read is collected
+// from the exact queue that accepted it.
+class PleReaderMux {
+public:
+    using Single = strata::ngram::PleReader;
+    using Multi = strata::ngram::PleMultiRootReader;
+
+    struct Ticket {
+        bool multi = false;
+        Single::Ticket single{};
+        Multi::Ticket multiroot{};
+    };
+
+    bool open(const std::string& path, uint64_t table_offset, uint64_t rows,
+              uint32_t max_inflight, uint64_t cache_rows, std::string& err,
+              bool io_thread, uint32_t row_bytes) {
+        const char* enabled = std::getenv("STRATA_PLE_MULTIROOT");
+        if (enabled != nullptr && std::atoi(enabled) != 0) {
+            const char* manifest = std::getenv("STRATA_PLE_MULTIROOT_MANIFEST");
+            if (manifest == nullptr || manifest[0] == '\0') {
+                err = "STRATA_PLE_MULTIROOT=1 requires STRATA_PLE_MULTIROOT_MANIFEST";
+                return false;
+            }
+            if (!multi_reader_.open(manifest, rows, row_bytes, max_inflight,
+                                    cache_rows, err, io_thread)) return false;
+            use_multi_ = true;
+            return true;
+        }
+
+        use_multi_ = false;
+        return single_reader_.open(path, table_offset, rows, max_inflight,
+                                   cache_rows, err, io_thread, row_bytes);
+    }
+
+    void close() {
+        // PleTable drains its public tickets before calling close(). The child
+        // readers still drain defensively if a caller closes after an error.
+        multi_reader_.close();
+        single_reader_.close();
+        use_multi_ = false;
+    }
+
+    bool is_open() const {
+        return use_multi_ ? multi_reader_.is_open() : single_reader_.is_open();
+    }
+    bool uses_multi() const { return use_multi_; }
+
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
+        Ticket ticket;
+        ticket.multi = use_multi_;
+        if (use_multi_) ticket.multiroot = multi_reader_.issue(rows, n, out_raw);
+        else ticket.single = single_reader_.issue(rows, n, out_raw);
+        return ticket;
+    }
+
+    bool collect(Ticket ticket, std::string& err) {
+        if (ticket.multi) {
+            if (!use_multi_) {
+                err = "PleReaderMux: multi-root ticket collected after reader mode changed";
+                return false;
+            }
+            return multi_reader_.collect(ticket.multiroot, err);
+        }
+        if (use_multi_) {
+            err = "PleReaderMux: single-root ticket collected after reader mode changed";
+            return false;
+        }
+        return single_reader_.collect(ticket.single, err);
+    }
+
+    void set_keepalive(double period_ms, double window_s) {
+        if (use_multi_) multi_reader_.set_keepalive(period_ms, window_s);
+        else single_reader_.set_keepalive(period_ms, window_s);
+    }
+    void set_injected_delay_us(double delay_us) {
+        if (use_multi_) multi_reader_.set_injected_delay_us(delay_us);
+        else single_reader_.set_injected_delay_us(delay_us);
+    }
+    strata::ngram::ReaderStats snapshot() const {
+        return use_multi_ ? multi_reader_.snapshot() : single_reader_.snapshot();
+    }
+    uint64_t cache_capacity() const {
+        return use_multi_ ? multi_reader_.cache_capacity() : single_reader_.cache_capacity();
+    }
+    uint64_t cache_size() const {
+        return use_multi_ ? multi_reader_.cache_size() : single_reader_.cache_size();
+    }
+
+private:
+    Single single_reader_;
+    Multi multi_reader_;
+    bool use_multi_ = false;
+};
+
+}  // namespace
+
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     uint8_t* anon = nullptr;
@@ -376,12 +476,12 @@ struct PleTable::Impl {
     // Direct mode (plan v0.3 P2): the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
     PleIo mode = PleIo::Mmap;
-    strata::ngram::PleReader reader;
-    strata::ngram::PleReader::Ticket ticket;
+    PleReaderMux reader;
+    PleReaderMux::Ticket ticket;
     bool pending = false;
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had
     // SpecMoEOff++ async raw-bytes batch ticket (STRATA_Q4_PLE_SPEC_BATCH)
-    strata::ngram::PleReader::Ticket batch_ticket;
+    PleReaderMux::Ticket batch_ticket;
     bool batch_pending = false;
     std::vector<uint32_t> batch_rows;
     uint8_t* batch_out_raw = nullptr;
@@ -394,7 +494,7 @@ struct PleTable::Impl {
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     static constexpr size_t kMaxPrefetch = 32;
     size_t n_prefetch = 0;
-    strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
+    PleReaderMux::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     float scale = 1.0f;               // the FP8 table's one scale
@@ -555,7 +655,15 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
     const bool alone = impl_->file->tensors().size() == 1;
-    if (t->offset > have || need > have - t->offset || (alone && (t->offset != 0 || need != have))) {
+    const char* multiroot_enabled = std::getenv("STRATA_PLE_MULTIROOT");
+    const bool use_multiroot = multiroot_enabled != nullptr && std::atoi(multiroot_enabled) != 0;
+    const char* multiroot_manifest = std::getenv("STRATA_PLE_MULTIROOT_MANIFEST");
+    if (use_multiroot && (multiroot_manifest == nullptr || multiroot_manifest[0] == '\0')) {
+        err = "STRATA_PLE_MULTIROOT=1 requires STRATA_PLE_MULTIROOT_MANIFEST";
+        close();
+        return false;
+    }
+    if (!use_multiroot && (t->offset > have || need > have - t->offset || (alone && (t->offset != 0 || need != have)))) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "PLE table size mismatch: %llu rows x %d B = %llu at offset %llu, but the file holds %llu from "
@@ -569,7 +677,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    impl_->data = impl_->file->tensor_data(*t);        // only a table that fits the file is mapped
+    // Multi-root mode uses the GGUF metadata only; table bytes live in the manifest's disjoint shards.
+    impl_->data = use_multiroot ? nullptr : impl_->file->tensor_data(*t);
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -807,7 +916,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
             return;
         }
         impl_->decode(raw, out160);
-        if (Impl::check_on()) impl_->check_row("read_row", row, raw, out160);
+        if (Impl::check_on() && !impl_->reader.uses_multi()) impl_->check_row("read_row", row, raw, out160);
         impl_->bytes_read += impl_->rb;
         return;
     }
@@ -854,7 +963,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
             impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
-        if (Impl::check_on())
+        if (Impl::check_on() && !impl_->reader.uses_multi())
             for (int h = 0; h < PLE_N_HEADS; ++h)
                 impl_->check_row("collect", impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
