@@ -1097,9 +1097,9 @@ Verifier::~Verifier() {
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_dev_skip_, h_cd_omega_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wait_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_dev_skip_, h_cd_omega_};
 #else
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_dev_skip_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wait_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_dev_skip_};
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -1499,6 +1499,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+               mapped(64, (void**) &h_wait_err_, (void**) &m_wait_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
 #ifdef STRATA_WITH_LOOP
@@ -2770,7 +2771,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == 1 && ple_on) {
 #endif
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                if (ar_on()) wait_flag_ge(m_flag_, 1, m_wait_err_, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
@@ -5252,7 +5253,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+            if (!fuse_rows) wait_flag_ge(m_flag_, ring, m_wait_err_, cs);
             stamp(l, 23, grp);
             if (zc_here) {
                 // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
@@ -5287,7 +5288,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs);
 #endif
                 else
-                    wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
+                    wait_flag_ge(m_flagA_, ring, m_wait_err_, cs);              // the pool published this group's GPU plan
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
@@ -5302,7 +5303,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                     wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
 #endif
-                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                else wait_flag_ge(m_flagB_, ring, m_wait_err_, cs);                 // the PCIe share is in staging (DMA) or mapped
                 if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                     uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -5398,7 +5399,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
 #endif
                     else
-                        wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
+                        wait_flag_ge(m_flag_, ring, m_wait_err_, cs);           // the CPU's share is in the mapped rows
                 }
                 stamp(l, 23, grp);
                 if (zc_here) {
@@ -6577,6 +6578,13 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
     return true;
 }
 
+bool Verifier::wait_flag_escape_failed(std::string& err) const {
+    if (h_wait_err_ == nullptr || *(const volatile uint32_t*) h_wait_err_ == 0u) return false;
+    *(volatile uint32_t*) h_wait_err_ = 0u;
+    err = "verify: GPU flag wait exceeded the 180 s safety escape; the window result was discarded";
+    return true;
+}
+
 bool Verifier::handoff_failed(std::string& err) const {
     if (herr_h_ == nullptr || *(const volatile uint32_t*) herr_h_ == 0) return false;
     err = "verify: layer split: the hand-off into layer " + std::to_string(lb_) + " did not arrive within " +
@@ -6612,6 +6620,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_host += ms_since(t0);
     if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (h_wait_err_ != nullptr) *(volatile uint32_t*) h_wait_err_ = 0u;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
@@ -6846,6 +6855,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
         if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        if (h_wait_err_ != nullptr) *(volatile uint32_t*) h_wait_err_ = 0u;
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
@@ -7158,6 +7168,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        if (wait_flag_escape_failed(err)) return false;
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -7186,6 +7197,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (wait_flag_escape_failed(err)) return false;
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -8823,6 +8835,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     const auto key = bkey(rows, S, hbase);
     const auto dkey = bkey_deferred(rows, S, hbase);
     bp_state_.select_batch(key);
+    if (h_wait_err_ != nullptr) *(volatile uint32_t*) h_wait_err_ = 0u;
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[dkey], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -9374,6 +9387,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         run_exec = exec_bm_[bk];
         bp_state_.select_batch(bk);
     }
+    if (h_wait_err_ != nullptr) *(volatile uint32_t*) h_wait_err_ = 0u;
     const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -9417,6 +9431,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
+        if (wait_flag_escape_failed(err)) return false;
         if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
             *(volatile uint32_t*) h_plan_err_ = 0;
             err = "verify batch: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
@@ -9494,6 +9509,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     cudaStreamSynchronize(copy_);
+    if (wait_flag_escape_failed(err)) return false;
     if (layer_ar_.active && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
         *(volatile uint32_t*) h_plan_err_ = 0;
         err = "verify batch: the per-layer resident plan met an expert that is not in VRAM (the residency table changed during the window)";
@@ -9931,6 +9947,7 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
         bp_state_.select_batch(bk);
         if (!batch_self_commits(rows, S)) commit_exec = commit_bm_[bk];
     }
+    if (h_wait_err_ != nullptr) *(volatile uint32_t*) h_wait_err_ = 0u;
     cudaError_t le = cudaGraphLaunch(run_exec, cs_);
     if (le == cudaSuccess && commit_exec != nullptr)   // (else the window has kept its rows itself)
         le = cudaGraphLaunch(commit_exec, cs_);   // right behind it: every row is kept
@@ -10073,6 +10090,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
+    if (wait_flag_escape_failed(err)) { b_running_ = false; return -1; }
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
         *(volatile uint32_t*) h_plan_err_ = 0;
         err = "verify batch: the resident plan met an expert that is not in VRAM (the residency table changed during the window)";
@@ -10323,6 +10341,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (h_wait_err_ != nullptr) *(volatile uint32_t*) h_wait_err_ = 0u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
@@ -10496,6 +10515,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
+    if (wait_flag_escape_failed(err)) return false;
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));

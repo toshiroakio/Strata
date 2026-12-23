@@ -23,6 +23,7 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/progress.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -406,9 +407,15 @@ public:
         e.serial = serial; e.file = f; e.parts = parts;
         bool ok = true;
         uint64_t written = 0;
+        SessionWriteOptions options = write_options_;
+        const SessionProgress prior_progress = options.progress;
+        options.progress = [prior_progress](uint64_t done, uint64_t total) {
+            progress_beat();
+            if (prior_progress) prior_progress(done, total);
+        };
         for (size_t k = 0; ok && k < parts; ++k) {   // (session_file_write writes the image it is given, not its stage images)
             size_t n = 0;
-            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error, write_options_);
+            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error, options);
             written += n;
         }
         if (!ok) {
@@ -960,14 +967,16 @@ public:
     }
     void push(Item&& it) {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return queue_.empty() || stop_; });
+        while (!cv_.wait_for(lk, std::chrono::seconds(1), [&] { return queue_.empty() || stop_; }))
+            progress_beat();
         if (stop_) return;
         queue_.push_back(std::move(it));
         cv_.notify_all();
     }
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
+        while (!cv_.wait_for(lk, std::chrono::seconds(1), [&] { return (queue_.empty() && !busy_) || stop_; }))
+            progress_beat();
     }
     /// Waits until the queue is drained and no write is in flight, or `deadline` passes.
     /// Returns true only when idle before `deadline`.
@@ -981,7 +990,8 @@ public:
     /// done ones count, so it returns at once); false: the writer is idle (or stopping) with none - waiting gives nothing back.
     bool wait_done() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return !done_.empty() || (queue_.empty() && !busy_) || stop_; });
+        while (!cv_.wait_for(lk, std::chrono::seconds(1), [&] { return !done_.empty() || (queue_.empty() && !busy_) || stop_; }))
+            progress_beat();
         return !done_.empty();
     }
     /// the written ones, to free or reuse on this thread
@@ -1025,6 +1035,7 @@ private:
             try { serial = write_(*inflight_); } catch (...) { serial = 0; }
             lk.lock();
             done_.push_back(Done{std::move(*inflight_), serial});
+            progress_beat();
             inflight_.reset();
             busy_ = false;
             cv_.notify_all();

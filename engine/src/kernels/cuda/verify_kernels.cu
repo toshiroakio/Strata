@@ -2816,7 +2816,8 @@ __device__ __forceinline__ unsigned long long strata_now_ns() {
     return t;
 }
 
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err) {
+    (void) err;
 #if defined(__HIPCC__) && defined(_WIN32)
     // Windows WDDM enforces a strict 2,000 ms TdrDelay; cap a single spin to 1,200 ms so an extreme
     // host/NVMe stall never resets the display driver.
@@ -2826,6 +2827,20 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
     while (*flag < value) {
         strata_spin_pause();
         if ((++iter & 255u) == 0u && strata_now_ns() - t0 > kWddmTdrEscapeNs) break;
+    }
+#elif defined(__linux__) && !defined(__HIPCC__)
+    // Linux/NVIDIA has no WDDM TDR. The host's 20 s release remains the primary path;
+    // this cap is the backstop if the host leaves while the device is still waiting.
+    constexpr unsigned long long kGpuWaitEscapeNs = 180'000'000'000ull;
+    const unsigned long long t0 = strata_now_ns();
+    uint32_t iter = 0;
+    while (*flag < value) {
+        strata_spin_pause();
+        if ((++iter & 255u) == 0u && strata_now_ns() - t0 > kGpuWaitEscapeNs) {
+            if (err != nullptr) *(volatile uint32_t*) err = 1u;
+            __threadfence_system();
+            return;
+        }
     }
 #else
     while (*flag < value) strata_spin_pause();
@@ -5437,8 +5452,8 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
     check("wait_copy_i32_from_mapped");
 }
 
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+void wait_flag_ge(const uint32_t* flag, uint32_t value, uint32_t* err, void* stream) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, err);
     check("wait_flag_ge");
 }
 

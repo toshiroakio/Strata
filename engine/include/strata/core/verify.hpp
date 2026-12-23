@@ -823,6 +823,7 @@ private:
     bool device_pcie_fill_solo_ = false;  ///< STRATA_DEVICE_PCIE_FILL=1 solo mode enabled
     bool device_pcie_fill_batch_ = false; ///< STRATA_BATCH_U70=1 batch mode enabled
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
+    uint32_t* h_wait_err_ = nullptr; uint32_t* m_wait_err_ = nullptr;   // set when a Linux GPU flag wait hits its safety cap
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
@@ -854,6 +855,7 @@ private:
     uint32_t* hdrop_h_ = nullptr;        ///< STRATA_TEST_HANDOFF_DROP: the writing stage withholds its flag (mapped)
     uint32_t* hdrop_d_ = nullptr;
     bool handoff_failed(std::string& err) const;   ///< the bounded hand-off wait timed out in the last window
+    bool wait_flag_escape_failed(std::string& err) const;   ///< the Linux GPU flag-wait escape fired in the last window
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
