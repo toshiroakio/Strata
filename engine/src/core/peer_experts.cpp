@@ -425,7 +425,7 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
 
         const auto& f = lay.fmt[(size_t) l];
 
-        strata::kernels::wait_flag_ge(d_seq, want, s);
+        strata::kernels::wait_flag_ge(d_seq, want, nullptr, s);
 
         PeerPlanDevice* pl = d_plans_ + (step % 256);
         strata::kernels::peer_plan(
