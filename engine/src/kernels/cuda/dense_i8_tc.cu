@@ -6752,7 +6752,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
 #endif
 }
 
-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
+#if !defined(__HIPCC__)   // the kernels below are always defined on CUDA (the launchers name them on every arch, as at dense_q8_0_tc_prefill_sm80_kernel); the TC body self-guards to sm_80+ and the repack kernels are portable, so gating the definitions behind STRATA_DENSE_I8_SM80 left sm_60/61/70 device passes without the symbols the host stubs reference
 namespace {
 // ---- Row-Scaled W8A8 Dense Trunk Verify (mma.sync.m16n8k32, zero inner-loop scale multiplies, cp.async.cg + PDL) ----
 __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
