@@ -144,7 +144,7 @@ SQ-20 рассчитан на видеокарту 24 GiB, SQ-15 — на 16 GiB
 
 Установите приложение, выберите модель и начните общаться. Для каждой системы — по одному установщику. При первом запуске приложение скачивает движок для вашей видеокарты. [Помощь с установщиком](../INSTALL.md#the-app).
 
-<sub>Файлы: `Strata-0.2.38-windows-x64-setup.exe` · `Strata-0.2.38-linux-x86_64.AppImage` · `Strata-0.2.38-macos-arm64.dmg`</sub>
+<sub>Файлы: `Strata-0.2.40-windows-x64-setup.exe` · `Strata-0.2.40-linux-x86_64.AppImage` · `Strata-0.2.40-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Десктопное приложение Strata: чат и живой предпросмотр кода рядом">
