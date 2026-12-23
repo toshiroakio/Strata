@@ -1,71 +1,130 @@
-# Q4 Lite PLE multi-root and fixed expert placement: source study and host prototype
+# Q4 Lite PLE multi-root and fixed expert placement
 
 Date: 2026-12-23  
-Base: `main@b18c971857dacc79c87f8d8e3f4d636c8735754e`.  
-Target: 4×V100 32 GB / Qwen4-35B-A3B. The external split-v100 branch is used only as a design reference; no code was copied.
+Feature branch: feat/v100-ple-multiroot-experts, PR #10.  
+Post-merge audit base: main@6e9cbbf2e0949eb7315e7991f06fa7536e19f79f (product 0.2.40, fork engine 0.1.92.1).  
+Reference feature base: b18c971857dacc79c87f8d8e3f4d636c8735754e.
 
-## Coverage check on the new main
+## Step 0 — post-merge coverage audit
 
-- `engine/include/strata/ngram/ple_reader.hpp:1-20, 52-84` documents the current single-table direct reader and bounded 8-way row cache. Its `open(path, table_offset, n_rows, ...)` accepts one path.
-- `engine/src/ngram/ple_reader.cpp:390-405` owns one `DirectFile file`; `:430-460` opens one file and validates one table extent. It has no root list, shard map or fixed placement.
-- `engine/src/kernels/ngram.cpp:369-405` stores one `PleReader`, one GGUF path and one table offset. `:457-588` validates one `per_layer_token_embd.weight` tensor and passes that single path to the direct reader.
-- `engine/src/kernels/ngram.cpp:572-589` already drops the mapping and uses `PleReader` for direct reads. On Linux, `engine/src/platform/direct_file.cpp` uses `O_DIRECT` preads; the existing direct-I/O path is therefore present, but it is single-source.
-- `engine/include/strata/core/ple_residency.hpp:13-35, 144-196` contains RAM admission/headroom policy for the whole PLE table. It is not multi-root storage or expert placement.
-- `engine/src/prefill/mmq_resident_sort.hpp:40-101` sorts experts by readiness tier / row count for scheduling. It does not pin an expert's backing storage to a stable disk root.
-- `engine/src/q4lite/q4_ple.cpp` is the PLE hash generator; it does not own file I/O. Q4 Lite's engine consumes `strata::kernels::PleTable` (see `engine/src/q4lite/q4_engine.cu:262,407`), so the actual I/O integration point is the shared `PleTable/PleReader` path, not the hash helper.
+The upstream merge is present on main. Its first parent is the pre-merge b18c97185…; the second parent is upstream 0.2.40. The product and engine version markers were checked at the merge SHA.
 
-**Coverage result:** direct O_DIRECT reads and a bounded row cache exist; multi-root disk placement and stable expert-to-root placement do not. Existing row-cache A–G work overlaps only with the bounded RAM row cache, not with the missing root assignment.
+A recursive tree comparison from the first parent to the merge SHA was made for:
 
-## Prototype added
+- engine/include/strata/ngram/
+- engine/src/ngram/
+- engine/src/q4lite/
+- engine/include/strata/q4lite/
+- engine/include/strata/core/
 
-`engine/src/q4lite/q4_ple_root_placement.hpp` is a clean-room, header-only host planner:
+There are no upstream changes to the existing PLE reader, PLE residency policy, Q4 PLE helper, Q4 manifest, or the branch's existing placement/run-manifest prototypes. New or changed files under engine/include/strata/core/ are unrelated helpers (CPU pool, RDNA, UMA, verification, VMM and device scratch); no PLE multi-root or expert storage-placement path was found.
 
-- stable root identities are supplied by the caller (hash of canonicalized root path);
-- pages and (layer, expert) pairs use separate placement domains;
-- rendezvous hashing selects one root deterministically;
-- adding/removing a root minimizes remapping: keys whose winning root remains in the old set keep their old owner;
-- no I/O, allocation, environment parsing, GPU dispatch or default changes are hidden in the helper.
+Relevant post-merge contracts, unchanged by the upstream series:
 
-The host test `engine/tests/q4lite/q4_ple_root_placement_test.cpp` covers deterministic page/expert placement, valid root sets and the rendezvous remapping property. It is deliberately an isolated planning prototype, not yet wired to `PleReader` or model loading.
+- engine/include/strata/ngram/ple_reader.hpp: one-path reader API, ticket issue/collect and bounded row cache.
+- engine/src/ngram/ple_reader.cpp: one DirectFile, one submission/completion queue and 4 KiB page grouping.
+- engine/src/platform/direct_file.cpp: platform direct-I/O implementation; Linux uses O_DIRECT.
+- engine/include/strata/core/ple_residency.hpp: whole-table RAM admission/headroom policy, not disk-root placement.
+- engine/src/kernels/ngram.cpp: PleTable metadata parsing and its single-file reader integration.
+- engine/include/strata/core/expert_cache.hpp and engine/include/strata/core/expert_source.hpp: VRAM cache/source abstractions; neither defines a multi-root expert backing store.
 
-## Why the I/O path is not wired in this prototype
+Coverage result: direct reads and bounded row caching already existed; upstream 0.2.39/0.2.40 did not add PLE multi-root I/O, a PLE shard manifest, or fixed expert-to-root storage. The existing q4_manifest.hpp is a Q4 model/config manifest, not a PLE storage manifest. The existing q4_ple.cpp creates PLE hashes; it is not the storage reader.
 
-The existing table format is one GGUF tensor with one validated byte extent. A real multi-root implementation needs an explicit immutable shard manifest (root ID, shard path, global first row, row count, row width, content hash), validation that shards form a gap-free/non-overlapping partition, and a reader that routes each requested row to the correct `DirectFile` while preserving page coalescing, in-flight tickets, error draining and cache semantics. Treating multiple roots as interchangeable copies would silently change storage semantics and is not done here.
+The SSH-form git ls-remote command could not be run from this environment because outbound DNS/network access to GitHub was unavailable; the live GitHub API refs/heads/main endpoint was used for the same ref check. No local checkout or merge/rebase was performed.
 
-Fixed expert placement likewise needs to be connected to the expert backing/cache allocator, not only to prefill scheduling. A stable assignment must be computed before cache admission and then respected by load, eviction, spill and recovery; the existing `mmq_resident_sort` order must remain a scheduling concern. No expert-cache allocator changes are made in this planning-only prototype.
+## Step 1 — manifest and multi-root PLE reader
 
-## Proposed opt-in manifest and runtime contract
+### Manifest v1
 
-A future integration should use an explicit manifest adjacent to the model, not infer shards from directory contents:
+Implemented in engine/include/strata/ngram/ple_multiroot_manifest.hpp:
 
-- versioned manifest, model UUID/hash, table tensor name/type/row bytes/total rows;
-- one or more roots with stable IDs, canonical paths, capacity budgets and expected filesystem/device identity;
-- per-shard `first_row`, `row_count`, file path, byte offset, byte length and content hash;
-- fixed expert entries `(layer, expert) -> root_id`, or a versioned deterministic rendezvous rule pinned to the manifest's root IDs;
-- reject missing roots, duplicate IDs, overlaps, gaps, hash mismatch, stale model UUID and insufficient aggregate capacity before opening the serving session;
-- keep the existing O_DIRECT source reader and bounded row cache; multi-root dispatch happens below the ticket API, with per-root queues and page coalescing that never merge I/O across file boundaries;
-- opt-in only, e.g. explicit manifest path. Unset means current single-file behavior. No automatic migration or fallback that silently changes placement.
+- model hash, fixed PLE tensor identity, row width and total row count;
+- root entries with a caller-supplied canonical identity, its stable 64-bit ID, absolute mount path and capacity budget;
+- shard entries with root ID, safe relative file path, contiguous global first_row/row_count, file byte offset/length and an expected SHA-256 field;
+- optional (layer, expert) -> root_id records for the fixed expert placement plan;
+- canonical field ordering before serialization and a control hash over the serialized payload.
 
-## 4×V100 measurement method (not run)
+Validation rejects unknown/duplicate root IDs, duplicate expert entries, unsafe relative paths, gaps/overlaps in row coverage, invalid byte extents, unsupported versions and mismatched row geometry. Version 1 intentionally supports one table shard per root; multiple files on one physical root need a later manifest version and a root-scoped multi-file scheduler.
 
-Use the same Qwen4-35B-A3B model files, prompt corpus, binary, context, batch, top-k, PLE format, GPU clocks and CPU quota for baseline and candidate. Keep the current single-root direct reader as A; candidate uses the explicit multi-root manifest as B. Run A/B/B/A in separate processes, at least three cycles, with root devices warmed/cold states recorded separately.
+The manifest control hash is FNV-1a-64 for deterministic accidental-corruption detection; it is not a cryptographic signature. Per-shard SHA-256 values are stored and included in that control hash, but this prototype checks their syntax rather than streaming and re-hashing every shard at startup. The packer/operator must verify physical shard contents before making a manifest live. Model SHA matching and filesystem UUID verification are likewise not yet wired to model/root discovery.
 
-Collect:
+### Reader and ticket behaviour
 
-- process RSS and peak RSS (MiB), PLE row-cache capacity/hits, and any pinned/locked bytes;
-- major and minor page faults from `/proc/<pid>/stat` / `getrusage`, sampled during load, prefill and decode separately;
-- per-root bytes/read count/queue depth, device utilization and read latency p50/p95/p99;
+Implemented in engine/include/strata/ngram/ple_multiroot_reader.hpp and engine/src/ngram/ple_multiroot_reader.cpp.
+
+Each manifest root gets its own existing PleReader, and therefore its own DirectFile, O_DIRECT file handle, worker/submission queue and bounded row cache. The existing direct reader remains responsible for aligned reads, page grouping and row-cache hits; the new adapter only partitions a parent request by owning shard and scatters bytes back into caller row order.
+
+Coalescing rule: rows are coalesced only when their aligned 4 KiB page is the same page in the same shard file. Consecutive global row numbers that lie on different roots are always separate reads. No I/O is merged across file boundaries. Per-root cache capacities and in-flight depths are divided from the caller's original totals, so their sums do not exceed the single-reader settings. Parent tickets are bounded by max_inflight; a saturated adapter returns an invalid ticket and collect reports back-pressure rather than retaining unbounded scratch state.
+
+A manifest/root-set change is refused while parent tickets are outstanding. Failed parent collection drains every submitted child ticket before returning an error and does not publish partially copied output. Closing drains child reads before releasing scratch buffers. The reader has a root-specific error-injection seam used by its host test.
+
+### PleTable integration and opt-in contract
+
+The existing PleTable path in engine/src/kernels/ngram.cpp now multiplexes the single-file and multi-root readers. The multi-root option is considered only for PleIo::Direct:
+
+    STRATA_PLE_MULTIROOT=1
+    STRATA_PLE_MULTIROOT_MANIFEST=/absolute/path/to/ple-manifest.json
+
+Both variables are required to activate the new path. When STRATA_PLE_MULTIROOT is unset or zero, the original single-GGUF path is used. Mmap and Anon modes ignore the multi-root environment variables. Production GPU dispatch and all default values are unchanged.
+
+The GGUF file is still parsed for tensor name, format and row geometry. In multi-root mode the source tensor bytes are read from the manifest shards, so the original GGUF tensor-extent check is skipped; manifest geometry must match the parsed model geometry. This is intentionally opt-in and should only be used with a matching shard set.
+
+Host tests are registered in engine/cmake/strata_gpu_engine.cmake as ple_multiroot_test. The test uses synthetic padded files and covers manifest round trip/deterministic serialization, manifest tampering, overlap rejection, placement remapping, same-page coalescing, a shard boundary, root-change refusal while a ticket is live, error draining and successful reads after an injected error.
+
+Not yet verified in this environment: the host target has been added but no compiler/test process has yet reported success. CI is the authoritative compile/test check. tools/check_no_ggml.py --sources and tools/check_no_mmq.py must be checked on the current head; their results are reported separately from the source audit.
+
+## Step 2 — fixed expert placement, conflict analysis and measurement method
+
+### Fixed placement and migration plan
+
+engine/include/strata/core/fixed_root_placement.hpp provides host-only rendezvous placement with separate page and expert key domains. A root ID is a stable hash of a canonical identity string, rather than a transient device index or enumeration order. plan_expert_migrations returns the exact (layer, expert, from_root, to_root) delta between two root sets.
+
+The minimal-movement rule is:
+
+- adding a root moves only experts for which the new root becomes the rendezvous winner; experts remaining owned by an old root do not move;
+- removing a root moves only experts previously owned by the removed root;
+- storage migration is a copy/verify/publish/reclaim transaction. The old copy must remain authoritative until the new bytes are verified and the new placement manifest is committed.
+
+Important boundary: this is a placement and migration planner, not a production expert file loader. The current FileExpertSource / Q4sExpertSource load from their existing single backing file/section, and ExpertCache admits and replaces VRAM slots but does not manage disk-root placement. No production expert load, eviction or spill code was changed. Thus the default spill path is unchanged, but production expert movement across roots is not implemented by this batch.
+
+### Residency and row-cache conflict table
+
+| Existing subsystem | Existing responsibility | Multi-root interaction / invariant |
+|---|---|---|
+| ple_residency.hpp | Whole-table RAM admission and headroom decision | The new reader does not change the aggregate table byte count or call a second residency admission. Each root's row cache is a slice of the existing configured total. |
+| PleReader row cache | Bounded LRU cache for rows of one file | Each global row belongs to exactly one validated shard; a row is looked up only in its owning root's cache. Child cache capacities sum to the configured parent capacity. Closing a root releases only its own cache. |
+| ExpertCache::admit/replace | VRAM slot selection and explicit replacement | Disk placement is not a VRAM eviction. The planner emits a storage move only; it does not call admit, replace or source release. There is no second eviction path in this prototype. |
+| FileExpertSource / Q4sExpertSource | Read blobs from the current single backing file/section; optional RAM/PCIe tiers | Not multi-root aware yet. Do not publish a new expert root map to production until a multi-root source can open, verify, load and recover each expert by that map. |
+| Spill / recovery | Existing source-specific fallback and current spill defaults | Unchanged. A future implementation must keep the old root copy until destination copy + checksum + manifest publication all succeed, then reclaim old storage. |
+
+For a root-set change, the future loader must: stop new submissions to affected roots; drain outstanding reads/tickets; calculate migration deltas; copy affected expert blobs; verify destination bytes; atomically publish the new manifest; then reclaim the old copy. On failure it keeps the old manifest and old source bytes. This ordering avoids residency/placement disagreement and double eviction.
+
+### 4×V100 ABBA run method — not run
+
+The executable harness is docs/research/v100-ple-multiroot-run.sh. Supply the exact production command after --; it executes three separate-process ABBA cycles (A=existing default, B=multi-root). It records per-process RSS/high-water RSS, minor/major faults, CPU and context switches, GPU nvidia-smi dmon samples, stdout/stderr and the PLE I/O report (including per-root counts when available). Preserve identical model files, prompt corpus, context, batch, top-k, PLE format, executable, CPU affinity/quota, GPU clocks and warm/cold device state across arms.
+
+For each arm, retain:
+- RSS and peak RSS during load, prefill and decode; major/minor faults and context switches;
+- per-root reads/bytes/cache statistics, plus read latency p50/p95/p99 from the engine's PLE I/O report;
 - prefill tokens/s and phase timing; decode tokens/s and p50/p95/p99 inter-token latency;
-- CPU utilization, context switches, I/O wait, worker count, GPU utilization, VRAM and thermal/power state;
-- fixed-placement stability across process restarts and after adding/removing a root: compare the generated (layer, expert)->root map to the manifest and count remapped entries.
+- CPU utilization, I/O wait, GPU utilization, VRAM and thermal/power state;
+- quality checks on the identical evaluation set: KLD and top-1 agreement between A and B.
 
-Acceptance requires identical gathered PLE row bytes and model outputs, no missing/duplicate row coverage, no O_DIRECT alignment violations, no unbounded metadata/RAM growth, and no regression beyond the predeclared noise band. Report each root's contribution separately; do not infer scaling from aggregate throughput.
+Use at least three ABBA cycles, report all individual runs and median/dispersion, and predeclare the accepted noise/regression band before looking at results. Reject any correctness difference, missing/duplicate row, O_DIRECT alignment failure, ticket leak, root-map drift, unexplained RSS/fault growth or p95 regression outside that band. Hardware runs are the owner's responsibility and were not performed here.
 
-No V100 hardware runs, RSS/fault/p95 measurements, production-load runs or quality checks were performed in this batch.
+## Known limitations and open questions
 
-## Decisions and open questions
+1. Per-shard SHA-256 is present in the format but not physically re-computed by the runtime. Who owns the trusted packer/verification step, and should runtime verification be optional or mandatory?
+2. The model SHA and the root's real filesystem/device identity are not checked against the manifest at PleTable::open; discovery must supply and verify those identities before production.
+3. Manifest v1 permits one shard per root. Decide whether future layouts need multiple shard files per root and a root-scoped multi-file reader.
+4. Production FileExpertSource / Q4sExpertSource integration for expert load/evict/spill remains open. The current migration planner is not the loader.
+5. The host test target is registered in the CUDA/HIP GPU-engine CMake branch because that is where the existing PLE reader and PleTable are built. A standalone CPU-only library split may be useful later, but was avoided to prevent build-graph churn.
+6. No 4×V100, ABBA, KLD/top-1, RSS/fault/p95 or production-load runs were performed.
 
-1. Keep the new planner opt-in and disconnected from production until the manifest, shard reader and expert-cache integration exist.
-2. Do not copy the kinoyu branch's PLE disk-cache or residency code. Its 2×V100 / Qwen3.8-Flash-Next / MTP-only target differs from this 4×V100 / Qwen4 target.
-3. Existing row-cache A–G remains orthogonal; do not rebase or modify that branch.
-4. Open question for the owner: should roots hold disjoint table shards (requires a sharded GGUF/manifest contract) or a bounded second-level page cache of the existing single GGUF (different semantics and write amplification)? The prototype intentionally does not choose silently.
+## Decisions
+
+- Keep multi-root I/O strictly opt-in; unset flags preserve current single-root behaviour.
+- Keep existing PleReader as the per-root direct I/O implementation; do not duplicate O_DIRECT, cache or ticket machinery.
+- Do not change production GPU dispatch, ple_residency, ExpertCache, or spill defaults in this batch.
+- Keep clean-room implementation independent of kinoyu code; no source was copied.
+- Leave hardware verification and the eventual production expert-source migration to the owner/stage window.

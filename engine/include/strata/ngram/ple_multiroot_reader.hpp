@@ -43,6 +43,7 @@ public:
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
     size_t outstanding_tickets() const;
+    std::string root_report() const;
 
     // Deterministic root-level failure seam for the host ticket-accounting test.
     // It is inert unless a test explicitly enables a root ID.

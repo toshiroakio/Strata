@@ -457,6 +457,9 @@ public:
     uint64_t cache_size() const {
         return use_multi_ ? multi_reader_.cache_size() : single_reader_.cache_size();
     }
+    std::string root_report() const {
+        return use_multi_ ? multi_reader_.root_report() : std::string();
+    }
 
 private:
     Single single_reader_;
@@ -1418,7 +1421,9 @@ std::string PleTable::io_report() const {
     if (s.keepalive_reads > 0 && n > 0 && n < (int) sizeof buf)
         std::snprintf(buf + n, sizeof buf - (size_t) n, ", SSD kept awake by %llu reads (slowest %.1f ms)",
                       (unsigned long long) s.keepalive_reads, s.keepalive_us_max / 1000.0);
-    return buf;
+    std::string report(buf);
+    report += impl_->reader.root_report();
+    return report;
 }
 
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {

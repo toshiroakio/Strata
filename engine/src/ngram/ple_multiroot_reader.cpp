@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -442,6 +443,25 @@ uint64_t PleMultiRootReader::cache_size() const {
 size_t PleMultiRootReader::outstanding_tickets() const {
     std::lock_guard<std::mutex> lk(impl_->tickets_mu);
     return impl_->tickets.size();
+}
+
+std::string PleMultiRootReader::root_report() const {
+    std::shared_lock<std::shared_mutex> life(impl_->lifecycle_mu);
+    std::string report;
+    char line[320];
+    for (const auto& root : impl_->roots) {
+        const ReaderStats stats = root->reader->snapshot();
+        const int n = std::snprintf(line, sizeof(line),
+            "  root=%016llx reads=%llu bytes=%llu read_p50_us=%.0f read_p95_us=%.0f cache=%llu/%llu rows\\n",
+            static_cast<unsigned long long>(root->id),
+            static_cast<unsigned long long>(stats.reads),
+            static_cast<unsigned long long>(stats.bytes),
+            stats.percentile(0.50), stats.percentile(0.95),
+            static_cast<unsigned long long>(root->reader->cache_size()),
+            static_cast<unsigned long long>(root->reader->cache_capacity()));
+        if (n > 0) report.append(line, static_cast<size_t>(std::min(n, static_cast<int>(sizeof(line) - 1))));
+    }
+    return report;
 }
 
 void PleMultiRootReader::set_injected_error_root(uint64_t root_id, bool enabled) {
