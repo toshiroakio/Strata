@@ -21,6 +21,11 @@ add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/pack_bpe_cod
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
+  # Independent expert multi-root manifest parser/validation (host-only; no GPU or source integration).
+  add_executable(expert_multiroot_manifest_test src/core/expert_multiroot_manifest_test.cpp)
+  target_include_directories(expert_multiroot_manifest_test PRIVATE include)
+  target_compile_features(expert_multiroot_manifest_test PRIVATE cxx_std_17)
+  add_test(NAME expert_multiroot_manifest_test COMMAND expert_multiroot_manifest_test)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)
   target_link_libraries(arch_defaults_test PRIVATE ${CMAKE_DL_LIBS})

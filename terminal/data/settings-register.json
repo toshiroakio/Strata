@@ -13649,6 +13649,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_MULTIROOT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/expert_multiroot_manifest.hpp",
+     "line": 60,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:221"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "[batch 10, Stage A] Reserved opt-in gate. Read only by the host-side manifest options accessor; no production expert source is wired in this batch. Stage B is deferred pending the engine-hang investigation."
+  },
+  {
+   "name": "STRATA_EXPERT_MULTIROOT_MANIFEST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/expert_multiroot_manifest.hpp",
+     "line": 61,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:222"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "[batch 10, Stage A] Path to the independent expert-storage manifest, read only by the host-side options accessor. No production source consumes it yet; Stage B is deferred pending the engine-hang investigation."
+  },
+  {
    "name": "STRATA_EXPERT_NIBBLE",
    "backends": [
     "cuda-hip"
@@ -67179,6 +67245,39 @@
    "status": "research",
    "owner": "q4lite",
    "note": "[batch 9] Absolute path to a validated PLE multi-root manifest; read only when STRATA_PLE_MULTIROOT=1 in Direct mode. Research-only."
+  },
+  {
+   "name": "STRATA_PLE_MULTIROOT_VERIFY_HASHES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ngram/ple_multiroot_reader.cpp",
+     "line": 26,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:253"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "[batch 10] Opt-in streaming SHA-256 verification of each PLE shard's logical byte extent during multi-root reader open. Default off to avoid hashing large files at startup."
   },
   {
    "name": "STRATA_PLE_PROBE",

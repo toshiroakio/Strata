@@ -1,5 +1,6 @@
 // Host-only multi-root manifest, placement and direct-reader ticket tests.
 #include "strata/core/fixed_root_placement.hpp"
+#include "strata/core/sha256.hpp"
 #include "strata/ngram/ple_multiroot_manifest.hpp"
 #include "strata/ngram/ple_multiroot_reader.hpp"
 
@@ -20,6 +21,16 @@ namespace rp = strata::core::fixed_root;
 namespace {
 
 int failures = 0;
+
+bool set_hash_verification(bool enabled) {
+#if defined(_WIN32)
+    return _putenv_s("STRATA_PLE_MULTIROOT_VERIFY_HASHES", enabled ? "1" : "") == 0;
+#else
+    return enabled ? setenv("STRATA_PLE_MULTIROOT_VERIFY_HASHES", "1", 1) == 0
+                   : unsetenv("STRATA_PLE_MULTIROOT_VERIFY_HASHES") == 0;
+#endif
+}
+
 #define CHECK(condition, ...) do { \
     if (!(condition)) { \
         std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
@@ -141,6 +152,12 @@ int main() {
 
     mr::Manifest manifest = make_manifest(a, b);
     std::string serialized, err;
+    CHECK(strata::core::sha256::file_range((a / "ple-a.rows").string(), 0, 16 * 128,
+                                            manifest.shards[0].sha256, err),
+          "hash first fixture shard: %s", err.c_str());
+    CHECK(strata::core::sha256::file_range((b / "ple-b.rows").string(), 0, 16 * 128,
+                                            manifest.shards[1].sha256, err),
+          "hash second fixture shard: %s", err.c_str());
     CHECK(mr::serialize(manifest, serialized, err), "manifest serialize: %s", err.c_str());
     mr::Manifest parsed;
     CHECK(mr::parse(serialized, parsed, err), "manifest round-trip: %s", err.c_str());
@@ -168,6 +185,29 @@ int main() {
     test_placement();
 
     strata::ngram::PleMultiRootReader reader;
+
+    // The opt-in verifier must reject changed shard bytes before any reader
+    // publishes a root. This check is independent of O_DIRECT availability.
+    {
+        std::fstream file(a / "ple-a.rows", std::ios::binary | std::ios::in | std::ios::out);
+        char first = 0;
+        bool changed = static_cast<bool>(file.read(&first, 1));
+        if (changed) {
+            first ^= 0x5a;
+            file.seekp(0, std::ios::beg);
+            file.write(&first, 1);
+            changed = static_cast<bool>(file);
+        }
+        CHECK(changed, "could not tamper with the first PLE shard fixture");
+    }
+    CHECK(set_hash_verification(true), "cannot enable PLE hash verification for the test");
+    const bool tampered_open = reader.open(manifest_path.string(), 32, 128, 8, 64, err, true);
+    CHECK(!tampered_open, "opt-in SHA-256 verifier accepted a modified PLE shard");
+    CHECK(err.find("SHA-256 mismatch") != std::string::npos,
+          "tampered shard was not rejected by the content hash: %s", err.c_str());
+    CHECK(write_shard(a / "ple-a.rows", 0, 16, 128), "cannot restore PLE shard fixture");
+    CHECK(set_hash_verification(false), "cannot disable PLE hash verification after the test");
+
     CHECK(reader.open(manifest_path.string(), 32, 128, 8, 64, err, true),
           "multi-root open: %s", err.c_str());
     if (!reader.is_open()) {

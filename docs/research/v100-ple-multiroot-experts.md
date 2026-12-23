@@ -202,3 +202,68 @@ Use at least three ABBA cycles, report all individual runs and median/dispersion
 - Do not change production GPU dispatch, ple_residency, ExpertCache, or spill defaults in this batch.
 - Keep clean-room implementation independent of kinoyu code; no source was copied.
 - Leave hardware verification and the eventual production expert-source migration to the owner/stage window.
+
+
+## Batch 10 — Stage A: independent expert-storage manifest (production deferred)
+
+### Scope boundary
+
+This batch adds only a host-side format, parser, validation and tests. It does **not** connect the format to FileExpertSource, Q4sExpertSource, ExpertCache, VRAM admission/replacement, RAM complement, prefetch, Direct I/O expert reads, eviction or spill. The existing single-file/section source path and production GPU dispatch remain untouched.
+
+The expert-storage format is independent of strata/ngram/ple_multiroot_manifest.hpp. The PLE manifest continues to describe PLE row shards only; it is not extended with expert records.
+
+### Expert manifest v1
+
+Header/API: engine/include/strata/core/expert_multiroot_manifest.hpp.
+
+Environment contract reserved for Stage B:
+
+- STRATA_EXPERT_MULTIROOT=1 enables the option; unset, 0, or any value other than the exact string 1 is off.
+- STRATA_EXPERT_MULTIROOT_MANIFEST=/absolute/path/to/expert-manifest.json names the expert manifest.
+- The Stage A accessor reads these variables for host-side tests and future wiring only. No production source calls it in this batch.
+
+The JSON document contains:
+
+- manifest_version, model_sha256, n_layers, and experts_per_layer;
+- roots: stable root_id, canonical identity, absolute host path, and aggregate capacity_bytes;
+- expert_blobs: one entry per (layer, expert) containing root_id, root-relative relative_path, byte_offset, logical byte_length, and SHA-256 of exactly those logical bytes;
+- control_hash: FNV-1a-64 over the canonical JSON payload, for deterministic accidental-corruption detection only. It is not a MAC or a signature.
+
+Validation requires exactly one blob for every key in the declared expert geometry; rejects duplicate/unknown roots and duplicate expert keys; checks each root ID against the stable hash of its identity; requires absolute root paths and safe relative blob paths; requires a 4096-byte-aligned offset and a valid 64-hex SHA-256 for each blob; checks integer overflow and aggregate padded bytes against root capacity.
+
+For every (root_id, relative_path) file, blob extents must start at offset zero and be contiguous in physical page layout: the next blob starts at align_up(previous.byte_offset + previous.byte_length, 4096). This rejects both overlap and gaps. byte_length and SHA-256 cover the logical blob only; the aligned padding is not hashed. A root may own more than one file, each of which starts at offset zero. Version 1 limits the root set to 64 and the manifest to one million blobs / 32 MiB.
+
+This describes placement and verified storage metadata only. It does not open expert files, validate their physical bytes at load time, or move any expert.
+
+### Atomic migration protocol — specification only
+
+A future root-set migration is a copy/verify/publish/reclaim transaction:
+
+1. Freeze new expert reads and writes for the affected keys and drain all operations that could retain pointers or staging buffers.
+2. Keep the current manifest and old source bytes authoritative. Calculate the exact (layer, expert, from_root, to_root) delta with plan_expert_migrations().
+3. Copy each affected logical blob to a temporary file on the destination root. Write the required page padding, durably flush the file (fsync / FlushFileBuffers or the platform equivalent), and compute SHA-256 over the logical bytes.
+4. Verify destination length, alignment and SHA-256 against the intended manifest entry. A failed copy or verification leaves the old manifest and old bytes untouched.
+5. Write the new manifest to a temporary sibling file, durably flush it, and atomically rename it into place on the same filesystem. Then durably flush the containing directory where the platform supports it. The manifest publication is the commit point.
+6. Only after publication succeeds, make the new manifest authoritative in memory and reclaim old extents no longer referenced by it. Reclaim failure is a storage leak to report, not a reason to roll back to a half-deleted old placement.
+
+Crash recovery must select either the previous complete manifest or the new complete manifest; it must never accept a partially written manifest. The old bytes remain until the new manifest is durably published. Cross-filesystem rename is not assumed: the temporary manifest must be created beside the target manifest. This protocol is documentation only in Stage A.
+
+### PLE shard content verification — opt-in
+
+STRATA_PLE_MULTIROOT_VERIFY_HASHES=1 makes PleMultiRootReader::open() stream SHA-256 over each shard's logical [byte_offset, byte_offset + byte_length) extent before opening/publishing the new root set. Padding is excluded. On a mismatch or short read, open fails and the fresh root set is discarded. The option is off by default; the unset/zero path does not hash shard contents.
+
+The shared host-only implementation is engine/include/strata/core/sha256.hpp. It reads in bounded 1 MiB chunks and does not allocate a shard-sized buffer. Hashing still reads the full logical shard extent and therefore remains an explicit operator/debug choice, not a startup default.
+
+### Host tests and validation
+
+- expert_multiroot_manifest_test: SHA-256 known vector, environment opt-in accessor, canonical serialization/parse/load, root and key uniqueness, full key coverage, safe paths, aligned and contiguous extents, capacity limits, and malformed SHA rejection. It is registered in the CPU-only CMake test block and needs no GPU.
+- ple_multiroot_test: additionally tampers with a synthetic PLE shard, enables STRATA_PLE_MULTIROOT_VERIFY_HASHES=1, and checks that open() rejects the content mismatch before attempting Direct I/O. The existing Direct I/O reader tests still depend on the host filesystem's Direct I/O support.
+
+Expected host commands (not executed in this environment):
+
+    cmake --build build --target expert_multiroot_manifest_test ple_multiroot_test
+    ctest --test-dir build --output-on-failure -R '^(expert_multiroot_manifest_test|ple_multiroot_test)$'
+
+### Stage B — intentionally deferred
+
+Production routing of expert loads, prefetch, Direct I/O, mapped pointers, RAM complement, VRAM cache replacement, eviction and spill is deferred until the live engine-hang investigation has identified and closed its root cause. No changes were made to the in-scope production source files for those paths. When Stage B starts, every new path must remain behind STRATA_EXPERT_MULTIROOT=1, with the existing default source and spill behavior unchanged.

@@ -2,10 +2,13 @@
 // range is served by its own existing PleReader / DirectFile queue.
 #include "strata/ngram/ple_multiroot_reader.hpp"
 #include "strata/ngram/ple_multiroot_manifest.hpp"
+#include "strata/core/sha256.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -16,6 +19,23 @@
 #include <vector>
 
 namespace strata::ngram {
+
+namespace {
+
+bool ple_verify_hashes_enabled() {
+    const char* value = std::getenv("STRATA_PLE_MULTIROOT_VERIFY_HASHES");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool same_sha256(std::string a, std::string b) {
+    if (a.size() != 64 || b.size() != 64) return false;
+    const auto lower = [](unsigned char c) { return static_cast<char>(std::tolower(c)); };
+    std::transform(a.begin(), a.end(), a.begin(), lower);
+    std::transform(b.begin(), b.end(), b.begin(), lower);
+    return a == b;
+}
+
+}  // namespace
 
 struct PleMultiRootReader::Impl {
     struct RootState {
@@ -175,6 +195,24 @@ bool PleMultiRootReader::open(const std::string& manifest_path, uint64_t expecte
             err = "PLE multi-root reader: shard file is not padded to the final direct-I/O page";
             for (auto& item : fresh) item->reader->close();
             return false;
+        }
+
+        // Expensive by design: opt-in only. Hash the logical shard extent, not
+        // the page padding, before any fresh root becomes visible to callers.
+        if (ple_verify_hashes_enabled()) {
+            std::string actual_sha256;
+            if (!strata::core::sha256::file_range(canonical_file.string(),
+                                                  shards[i].byte_offset,
+                                                  shards[i].byte_length,
+                                                  actual_sha256, err)) {
+                for (auto& item : fresh) item->reader->close();
+                return false;
+            }
+            if (!same_sha256(actual_sha256, shards[i].sha256)) {
+                err = "PLE multi-root reader: SHA-256 mismatch for shard " + canonical_file.string();
+                for (auto& item : fresh) item->reader->close();
+                return false;
+            }
         }
 
         auto root = std::make_unique<Impl::RootState>();
