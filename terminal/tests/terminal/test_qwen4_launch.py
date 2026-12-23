@@ -493,10 +493,11 @@ class Flags(unittest.TestCase):
                 os.chdir(previous)
 
     def test_bad_values_are_refused_in_plain_words(self):
-        for argv in (("--effort", "medium"), ("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
+        for argv in (("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
             with self.assertRaises(SystemExit):
                 with mock.patch("sys.stderr"):
                     self.parse(*argv)
+        self.assertEqual(self.parse("--effort", "medium").effort, "medium")   # 0.2.38: "medium" is a word the parser accepts for Glimmer (glimmer_family.REASONING_LEVELS); Qwen4's own table does not carry it (qwen4_family.effort_of maps it to None)
 
     def test_flags_text_is_copyable_and_the_preset_round_trips(self):
         s = S.LaunchSettings(family=FAM, model="Ultra", effort="high", loop="on", ple="q8")
