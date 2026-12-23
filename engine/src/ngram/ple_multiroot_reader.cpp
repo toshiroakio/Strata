@@ -51,6 +51,7 @@ struct PleMultiRootReader::Impl {
     uint32_t row_bytes = 0;
     bool opened = false;
     bool io_thread = true;
+    uint32_t max_parent_tickets = 0;
     multiroot::Manifest manifest;
 
     bool collect_part(Part& part, std::string& err) {
@@ -187,6 +188,7 @@ bool PleMultiRootReader::open(const std::string& manifest_path, uint64_t expecte
     impl_->total_rows = expected_rows;
     impl_->row_bytes = expected_row_bytes;
     impl_->io_thread = io_thread;
+    impl_->max_parent_tickets = max_inflight;
     impl_->opened = true;
     err.clear();
     return true;
@@ -237,8 +239,15 @@ PleMultiRootReader::Ticket PleMultiRootReader::issue(const uint32_t* rows, size_
     Ticket ticket;
     {
         std::lock_guard<std::mutex> lk(impl_->tickets_mu);
-        ticket.id = impl_->next_ticket++;
-        if (impl_->next_ticket == 0) impl_->next_ticket = 1;
+        if (impl_->tickets.size() >= impl_->max_parent_tickets) {
+            ticket.id = 0;  // explicit back-pressure: no unbounded parent scratch buffers
+            return ticket;
+        }
+        do {
+            ticket.id = impl_->next_ticket++;
+            if (impl_->next_ticket == 0) impl_->next_ticket = 1;
+        } while (ticket.id == 0 || impl_->tickets.find(ticket.id) != impl_->tickets.end());
+        impl_->tickets.emplace(ticket.id, Impl::TicketState{});  // reserve before submitting child work
     }
 
     Impl::TicketState state;
@@ -326,13 +335,18 @@ PleMultiRootReader::Ticket PleMultiRootReader::issue(const uint32_t* rows, size_
 
     {
         std::lock_guard<std::mutex> lk(impl_->tickets_mu);
-        impl_->tickets.emplace(ticket.id, std::move(state));
+        auto reserved = impl_->tickets.find(ticket.id);
+        if (reserved != impl_->tickets.end()) reserved->second = std::move(state);
     }
     return ticket;
 }
 
 bool PleMultiRootReader::collect(Ticket ticket, std::string& err) {
     std::shared_lock<std::shared_mutex> life(impl_->lifecycle_mu);
+    if (ticket.id == 0) {
+        err = "PLE multi-root reader: too many outstanding parent tickets";
+        return false;
+    }
     Impl::TicketState state;
     {
         std::lock_guard<std::mutex> lk(impl_->tickets_mu);

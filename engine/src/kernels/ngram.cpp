@@ -656,7 +656,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
     const bool alone = impl_->file->tensors().size() == 1;
     const char* multiroot_enabled = std::getenv("STRATA_PLE_MULTIROOT");
-    const bool use_multiroot = multiroot_enabled != nullptr && std::atoi(multiroot_enabled) != 0;
+    const bool use_multiroot = io.mode == PleIo::Direct &&
+        multiroot_enabled != nullptr && std::atoi(multiroot_enabled) != 0;
     const char* multiroot_manifest = std::getenv("STRATA_PLE_MULTIROOT_MANIFEST");
     if (use_multiroot && (multiroot_manifest == nullptr || multiroot_manifest[0] == '\0')) {
         err = "STRATA_PLE_MULTIROOT=1 requires STRATA_PLE_MULTIROOT_MANIFEST";

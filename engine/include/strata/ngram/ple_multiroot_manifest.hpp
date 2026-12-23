@@ -250,8 +250,8 @@ inline bool validate_fields(const Manifest& manifest, std::string& err) {
             return fail(err, "PLE multi-root manifest: each shard needs a 64-character SHA-256");
         const auto root = std::find_if(manifest.roots.begin(), manifest.roots.end(),
                                        [&](const Root& item) { return item.id == shard.root_id; });
-        if (root == manifest.roots.end() || shard.byte_length > root->capacity_bytes)
-            return fail(err, "PLE multi-root manifest: shard exceeds its root capacity budget");
+        if (root == manifest.roots.end() || shard.byte_offset + shard.byte_length > root->capacity_bytes)
+            return fail(err, "PLE multi-root manifest: shard extent exceeds its root capacity budget");
         next_row += shard.row_count;
     }
     if (next_row != manifest.total_rows || used_roots.size() != manifest.roots.size())
