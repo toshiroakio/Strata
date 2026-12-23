@@ -452,7 +452,7 @@ std::string PleMultiRootReader::root_report() const {
     for (const auto& root : impl_->roots) {
         const ReaderStats stats = root->reader->snapshot();
         const int n = std::snprintf(line, sizeof(line),
-            "  root=%016llx reads=%llu bytes=%llu read_p50_us=%.0f read_p95_us=%.0f cache=%llu/%llu rows\\n",
+            "  root=%016llx reads=%llu bytes=%llu read_p50_us=%.0f read_p95_us=%.0f cache=%llu/%llu rows\n",
             static_cast<unsigned long long>(root->id),
             static_cast<unsigned long long>(stats.reads),
             static_cast<unsigned long long>(stats.bytes),

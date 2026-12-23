@@ -515,7 +515,7 @@ struct PleTable::Impl {
     /// One decoded row (`out160`, from `raw`): when a value is not finite or beyond 1e5 (a real PLE value is orders smaller; the
     /// largest an IQ4_NL row can decode to is 8.3e6), say which row, where, and whether the delivered bytes are the file's.
     void check_row(const char* where, uint32_t row, const uint8_t* raw, const float* out160) const {
-        if (check_reports >= 8 || row >= n_rows) return;
+        if (reader.uses_multi() || check_reports >= 8 || row >= n_rows) return;
         int bad = -1;
         for (int j = 0; j < PLE_HEAD_DIM; ++j)
             if (!std::isfinite(out160[j]) || std::fabs(out160[j]) > 1e5f) { bad = j; break; }
@@ -650,7 +650,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // The size arithmetic is checked before it is used (#865): a header that claims enough rows to wrap the 64-bit
     // product, or a data section that starts past the end of the file, must be refused, not compared after wrapping.
     if (impl_->n_rows > std::numeric_limits<uint64_t>::max() / impl_->rb ||
-        impl_->file->data_start() > impl_->file->file_size()) {
+        impl_->file->data_start() > impl_->file->file_size() ||
+        t->offset > std::numeric_limits<uint64_t>::max() - impl_->file->data_start()) {
         err = "PLE table size overflow or invalid data offset in " + gguf_path;
         close();
         return false;
