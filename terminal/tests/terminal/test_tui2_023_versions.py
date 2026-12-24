@@ -41,27 +41,29 @@ class VersionBump(unittest.TestCase):
         # fork 0.1.90.1: the fork version is the Niko base plus our own sub-version: upstream's CMake for v0.2.38 stood at 0.1.90, and the update feed parser pads versions to four parts, so 0.1.90.0 would compare equal to 0.1.90 (Niko's number, not newer) while 0.1.90.1 = (0,1,90,1) sorts strictly above 0.1.90 = (0,1,90,0); Control, the engines, Metal and ncsy are aligned to 0.1.90.1; the published v0.2.38 assets keep their own versions, the fork delivers by copy+pin, not feed.
         # 0.2.40 (DeepSeek-V4.1-Flash-1214 HF multi-shard catalog hotfix: app and Terminal 0.2.40, Control 0.1.92, carried 0.1.91 engines).
         # fork 0.1.92.1: the fork version is the Niko base plus our own sub-version: upstream's CMake for v0.2.40 stood at 0.1.92, and the update feed parser pads versions to four parts, so 0.1.92.0 would compare equal to 0.1.92 (Niko's number, not newer) while 0.1.92.1 = (0,1,92,1) sorts strictly above 0.1.92 = (0,1,92,0); Control, the engines, Metal and ncsy are aligned to 0.1.92.1; the published v0.2.40 assets keep their own versions, the fork delivers by copy+pin, not feed.
-        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.40")
-        self.assertEqual(strata_cli.version(), "0.1.92.1")             # the CMake project version: Control
-        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.92.1")
+        # 0.2.41 (Strata 0.2.41 release: app and Terminal 0.2.41, Control and rebuilt engines 0.1.93).
+        # fork 0.1.93.1: the fork version is the Niko base plus our own sub-version: upstream's CMake for v0.2.41 stood at 0.1.93, and the update feed parser pads versions to four parts, so 0.1.93.0 would compare equal to 0.1.93 (Niko's number, not newer) while 0.1.93.1 = (0,1,93,1) sorts strictly above 0.1.93 = (0,1,93,0); Control, the engines, Metal and ncsy are aligned to 0.1.93.1; the published v0.2.41 assets keep their own versions, the fork delivers by copy+pin, not feed.
+        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.41")
+        self.assertEqual(strata_cli.version(), "0.1.93.1")             # the CMake project version: Control
+        self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.93.1")
         # the Metal engine's --version: the release script passes <engine version>-metal (tools/packaging/mac/build_engine.sh); a plain cmake build keeps this default
         metal = (ROOT.parent / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(STRATA_METAL_VERSION "0.1.92.1-metal" CACHE STRING', metal)
+        self.assertIn('set(STRATA_METAL_VERSION "0.1.93.1-metal" CACHE STRING', metal)
         self.assertIn('STRATA_VERSION="${STRATA_METAL_VERSION}"', metal)
         self.assertIn('-DSTRATA_METAL_VERSION="$VERSION-metal"', (ROOT.parent / "tools" / "packaging" / "mac" / "build_engine.sh").read_text(encoding="utf-8"))
 
     def test_every_place_the_app_version_lives_says_0_2_3(self):
-        self.assertEqual(first("../app/desktop/src-tauri/Cargo.toml", r'^version = "([^"]+)"'), "0.2.40")
+        self.assertEqual(first("../app/desktop/src-tauri/Cargo.toml", r'^version = "([^"]+)"'), "0.2.41")
         lock = (ROOT.parent / "app" / "desktop" / "src-tauri" / "Cargo.lock").read_text(encoding="utf-8")
-        self.assertRegex(lock, r'name = "strata-desktop"\r?\nversion = "0.2.40"')
-        self.assertEqual(json.loads((ROOT.parent / "app" / "desktop" / "package.json").read_text(encoding="utf-8"))["version"], "0.2.40")
+        self.assertRegex(lock, r'name = "strata-desktop"\r?\nversion = "0.2.41"')
+        self.assertEqual(json.loads((ROOT.parent / "app" / "desktop" / "package.json").read_text(encoding="utf-8"))["version"], "0.2.41")
         host = json.loads((ROOT.parent / "app" / "host" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(host["version"], "0.2.40")
+        self.assertEqual(host["version"], "0.2.41")
         locked = json.loads((ROOT.parent / "app" / "host" / "package-lock.json").read_text(encoding="utf-8"))
-        self.assertEqual((locked["version"], locked["packages"][""]["version"]), ("0.2.40", "0.2.40"))
+        self.assertEqual((locked["version"], locked["packages"][""]["version"]), ("0.2.41", "0.2.41"))
 
     def test_the_documents_that_state_the_current_version_agree(self):
-        self.assertIn("Version 0.2.40, engine 0.1.92.1.", (ROOT.parent / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn("Version 0.2.41, engine 0.1.93.1.", (ROOT.parent / "AGENTS.md").read_text(encoding="utf-8"))
         for name in ("README.md", "docs/lang/README.de.md", "docs/lang/README.es.md", "docs/lang/README.fr.md", "docs/lang/README.ja.md", "docs/lang/README.pl.md", "docs/lang/README.pt-BR.md", "docs/lang/README.zh-CN.md"):
             text = (ROOT.parent / name).read_text(encoding="utf-8")
             self.assertRegex(text, r"Strata-0[.]2[.][0-9]+-", name)       # (the restyled READMEs state the app version through the download buttons; their owner moves them to the release)
@@ -70,7 +72,7 @@ class VersionBump(unittest.TestCase):
     def test_version_prints_the_product_and_the_build(self):
         done = subprocess.run([sys.executable, str(ROOT / "strata.py"), "--version"], capture_output=True, text=True, cwd=str(ROOT),
                               env={**os.environ, "STRATA_NO_HANDOVER": "1"})
-        self.assertTrue(done.stdout.startswith("strata 0.2.40 (build 0.1.92.1;"), done.stdout)
+        self.assertTrue(done.stdout.startswith("strata 0.2.41 (build 0.1.93.1;"), done.stdout)
 
 
 class UpdateFromTheLastRelease(test_updater.UpdaterCase):

@@ -381,7 +381,8 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionWriteOptions& write_opts = {}) {
         const size_t parts = 1 + image.stage_images.size();
         if (parts > 64) { error = "too many layer-split stages for SSD spill"; return false; }
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(parts) << 20);   // the payload and the files' own tables
@@ -402,13 +403,22 @@ public:
             serial = next_serial_++;
             f = ns_.file_for(serial);
         }
+        // upstream 0.2.41 (#11116): a per-call write_opts carries the serve watchdog's progress beats and bounded phase
+        // allowances.  The tier's own injectable write_options_ (fork host tests force a stage failure) is the base; any
+        // field the call set wins and the rest come from the member, so neither path is lost and the beats fire per stage.
+        SessionWriteOptions wopts = write_options_;
+        if (write_opts.min_free_bytes) wopts.min_free_bytes = write_opts.min_free_bytes;
+        if (!write_opts.durable) wopts.durable = false;
+        if (write_opts.progress) wopts.progress = write_opts.progress;
+        if (write_opts.phase) wopts.phase = write_opts.phase;
+        if (write_opts.fault) wopts.fault = write_opts.fault;
         Entry e;
         e.serial = serial; e.file = f; e.parts = parts;
         bool ok = true;
         uint64_t written = 0;
         for (size_t k = 0; ok && k < parts; ++k) {   // (session_file_write writes the image it is given, not its stage images)
             size_t n = 0;
-            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error, write_options_);
+            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error, wopts);
             written += n;
         }
         if (!ok) {

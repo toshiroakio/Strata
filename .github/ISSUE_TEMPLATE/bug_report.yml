@@ -84,7 +84,7 @@ body:
     attributes:
       label: Strata version
       description: "In the app: Settings > About. In the Terminal: `strata --version`. From source: the About tab of the web page, or `engine` in `GET /v1/status`, or the git commit."
-      placeholder: "Strata 0.2.40 · engine 0.1.92.1"
+      placeholder: "Strata 0.2.41 · engine 0.1.93.1"
     validations:
       required: true
   - type: input
