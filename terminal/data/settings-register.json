@@ -5488,6 +5488,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BMG_GGUF_FUSED_GU",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 5184,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:509"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to disable fused gate/up, SwiGLU and hidden quantization for resident Qwen4 GGUF INT8 prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BMG_GGUF_KQ_PANELS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 6546,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:510"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to use the original oneMKL path for resident Qwen4 GGUF Q2_K and Q3_K expert panels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BMG_MMVF_SG16",
    "backends": [
     "sycl"
@@ -9998,7 +10058,19 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
-     "line": 808,
+     "line": 914,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
+     "line": 950,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 222,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -98870,6 +98942,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_PROMPT_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/qwen4_bmg.hpp",
+     "line": 56,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:50"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to restore the previous Qwen4 GGUF prompt paths for the hyper-connection mix, Q4_K expert down projection and DFlash 2 context projections on Battlemage.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_QSA",
    "backends": [
     "sycl"
@@ -102166,6 +102268,39 @@
    "status": "opt-in",
    "owner": "comm",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_UNIEP_MULTICAST)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UNIFIED_STARTUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12938,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4cca982454",
+   "first_date": "2026-12-23",
+   "since": null,
+   "last_commit": "4cca982454",
+   "last_date": "2026-12-23",
+   "status": "rollback",
+   "owner": "program",
+   "note": "Default ON (0 disables): the unified startup pass fills the GPU cache slots from the complement build's own whole-layer region reads - one drive read feeds both the GPU cache and the RAM arena; =0 restores the two-pass flow (#11036).",
    "retire_after": "",
    "retired_in": ""
   },
