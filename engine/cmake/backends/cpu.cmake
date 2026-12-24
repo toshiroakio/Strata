@@ -26,6 +26,28 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(expert_multiroot_manifest_test PRIVATE include)
   target_compile_features(expert_multiroot_manifest_test PRIVATE cxx_std_17)
   add_test(NAME expert_multiroot_manifest_test COMMAND expert_multiroot_manifest_test)
+  add_executable(ple_multiroot_options_test src/kernels/ple_multiroot_options_test.cpp)
+  target_include_directories(ple_multiroot_options_test PRIVATE include)
+  target_compile_features(ple_multiroot_options_test PRIVATE cxx_std_17)
+  add_test(NAME ple_multiroot_options_test COMMAND ple_multiroot_options_test)
+  # The PLE multi-root reader and its existing DirectFile backend are exercised in the CPU-only CI preset.
+  add_executable(ple_multiroot_test
+    src/ngram/ple_multiroot_test.cpp
+    src/ngram/ple_multiroot_reader.cpp
+    src/ngram/ple_reader.cpp
+    src/platform/direct_file.cpp)
+  target_include_directories(ple_multiroot_test PRIVATE include)
+  target_compile_features(ple_multiroot_test PRIVATE cxx_std_17)
+  find_package(Threads REQUIRED)
+  target_link_libraries(ple_multiroot_test PRIVATE Threads::Threads)
+  add_test(NAME ple_multiroot_test COMMAND ple_multiroot_test)
+  set_tests_properties(ple_multiroot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+  # Header-only deterministic placement planner: keep its host test in the CPU CI preset.
+  add_executable(q4_ple_root_placement_test tests/q4lite/q4_ple_root_placement_test.cpp)
+  target_include_directories(q4_ple_root_placement_test PRIVATE include src/q4lite)
+  target_compile_features(q4_ple_root_placement_test PRIVATE cxx_std_17)
+  add_test(NAME q4_ple_root_placement_test COMMAND q4_ple_root_placement_test)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)
   target_link_libraries(arch_defaults_test PRIVATE ${CMAKE_DL_LIBS})

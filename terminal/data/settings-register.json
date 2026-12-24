@@ -68705,13 +68705,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
-     "line": 389,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/ngram.cpp",
-     "line": 662,
+     "line": 658,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68721,8 +68715,16 @@
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 8,
+     "value": "os.environ[\"STRATA_PLE_MULTIROOT\"]"
+    }
+   ],
    "launch_reads": [],
    "doc_mentions": [
     "docs/research/v100-ple-multiroot-experts.md:65",
@@ -68734,9 +68736,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "research",
+   "status": "opt-in",
    "owner": "q4lite",
-   "note": "[batch 9] Opt-in multi-root direct PLE reader prototype; requires STRATA_PLE_MULTIROOT_MANIFEST. Research-only, off unless set; do not enable outside a validated shard set."
+   "note": "Opt-in PLE multi-root Direct reader; unset is off and the default single-root path is unchanged."
   },
   {
    "name": "STRATA_PLE_MULTIROOT_MANIFEST",
@@ -68746,13 +68748,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
-     "line": 391,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/ngram.cpp",
-     "line": 665,
+     "line": 661,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68762,8 +68758,16 @@
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 10,
+     "value": "os.environ[\"STRATA_PLE_MULTIROOT_MANIFEST\"]"
+    }
+   ],
    "launch_reads": [],
    "doc_mentions": [
     "docs/research/v100-ple-multiroot-experts.md:66"
@@ -68773,9 +68777,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "research",
+   "status": "opt-in",
    "owner": "q4lite",
-   "note": "[batch 9] Absolute path to a validated PLE multi-root manifest; read only when STRATA_PLE_MULTIROOT=1 in Direct mode. Research-only."
+   "note": "Absolute path to the PLE multi-root manifest; used only with STRATA_PLE_MULTIROOT=1 in Direct mode."
   },
   {
    "name": "STRATA_PLE_MULTIROOT_VERIFY_HASHES",
@@ -68795,8 +68799,16 @@
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 12,
+     "value": "os.environ[\"STRATA_PLE_MULTIROOT_VERIFY_HASHES\"]"
+    }
+   ],
    "launch_reads": [],
    "doc_mentions": [
     "docs/research/v100-ple-multiroot-experts.md:253"
@@ -68806,9 +68818,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "research",
+   "status": "opt-in",
    "owner": "q4lite",
-   "note": "[batch 10] Opt-in streaming SHA-256 verification of each PLE shard's logical byte extent during multi-root reader open. Default off to avoid hashing large files at startup."
+   "note": "Opt-in streaming SHA-256 verification of each PLE shard's logical byte extent; off by default to avoid hashing large files at startup."
   },
   {
    "name": "STRATA_PLE_PROBE",

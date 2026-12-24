@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from strata_cli.launch import access as acc
 from strata_cli.launch import modelstate
+from strata_cli.launch.ple_multiroot_env import carry_ple_multiroot_env
 from strata_cli.launch import settings as S
 from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row
 from strata_cli.launch.custom import custom_alias, qwen4_gguf_pair
@@ -1539,6 +1540,7 @@ class Runner:
 
     def _env(self) -> dict[str, str]:
         env = quiet_crash_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))   # no debugger on a user's machine
+        env = carry_ple_multiroot_env(env)
         env.pop("STRATA_NO_ACQUIRE", None)                  # launch is the explicit step that may download
         if self.components_dir:
             env["STRATA_COMPONENTS_DIR"] = self.components_dir

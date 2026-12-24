@@ -171,6 +171,8 @@ struct PleIoOptions {
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache, in ROWS: 1,048,576 x 90 B ~ 95 MB (IQ4_NL), ~160 MB (FP8),
                                      ///< ~335 MB (BF16); 0 disables
     bool io_thread = true;           ///< reads submitted by a worker thread, not the caller
+    bool multiroot = false;          ///< opt-in: read PLE table from several disk roots (Direct mode only)
+    std::string multiroot_manifest;  ///< path to the multi-root manifest (JSON, see ple_multiroot_manifest.hpp)
     /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
     /// the prompt or token path. Needs RAM for the full table (28.8 GB IQ4_NL, 51.2 GB FP8). mlock on POSIX,
     /// the process working-set minimum plus VirtualLock on Windows; `locked()` reports the outcome.
@@ -245,6 +247,7 @@ public:
     /// conversation cache no room (#4518).
     bool unlock();
     uint64_t rows() const;
+    bool multiroot_active() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.
     uint64_t table_bytes() const;

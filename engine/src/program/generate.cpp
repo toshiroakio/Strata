@@ -1119,6 +1119,7 @@ struct Options {
     std::string embd_gguf;
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
+    std::string ple_multiroot_manifest;
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
@@ -4530,6 +4531,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
+        else if (a == "--ple-multiroot-manifest") o.ple_multiroot_manifest = next("--ple-multiroot-manifest");
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") { o.ple_inflight = std::atoi(next("--ple-inflight")); o.ple_inflight_explicit = true; }
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
@@ -6006,6 +6008,22 @@ int main(int argc, char** argv) {
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
+    }
+    if (!o.ple_multiroot_manifest.empty()) {
+        if (o.ple_io != "direct") {
+            std::fprintf(stderr, "strata generate: --ple-multiroot-manifest requires --ple-io direct\n");
+            return 2;
+        }
+        if (o.ple_gguf.empty()) {
+            std::fprintf(stderr, "strata generate: --ple-multiroot-manifest requires --ple-gguf for PLE metadata\n");
+            return 2;
+        }
+        std::error_code manifest_ec;
+        if (!std::filesystem::is_regular_file(o.ple_multiroot_manifest, manifest_ec)) {
+            std::fprintf(stderr, "strata generate: PLE multi-root manifest is not a regular file: %s\n",
+                         o.ple_multiroot_manifest.c_str());
+            return 2;
+        }
     }
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
@@ -7689,6 +7707,8 @@ int main(int argc, char** argv) {
         else
             pio.mode = strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        pio.multiroot = !o.ple_multiroot_manifest.empty();
+        pio.multiroot_manifest = o.ple_multiroot_manifest;
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -7730,7 +7750,7 @@ int main(int argc, char** argv) {
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit && !ple_table.multiroot_active()) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = ::strata::program::RuntimeConfig::value("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
@@ -7865,7 +7885,7 @@ int main(int argc, char** argv) {
         }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
-        if (pio.mode == strata::kernels::PleIo::Direct && ::strata::program::RuntimeConfig::value("STRATA_PLE_PROBE") == nullptr) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !ple_table.multiroot_active() && ::strata::program::RuntimeConfig::value("STRATA_PLE_PROBE") == nullptr) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
             const double rps = ple_direct_rows_per_s(ple_table);
             if (rps >= kSlowRowsPerS)

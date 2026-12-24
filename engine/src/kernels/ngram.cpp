@@ -2,6 +2,7 @@
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple_multiroot_options.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -385,14 +386,9 @@ public:
 
     bool open(const std::string& path, uint64_t table_offset, uint64_t rows,
               uint32_t max_inflight, uint64_t cache_rows, std::string& err,
-              bool io_thread, uint32_t row_bytes) {
-        const char* enabled = std::getenv("STRATA_PLE_MULTIROOT");
-        if (enabled != nullptr && std::atoi(enabled) != 0) {
-            const char* manifest = std::getenv("STRATA_PLE_MULTIROOT_MANIFEST");
-            if (manifest == nullptr || manifest[0] == '\0') {
-                err = "STRATA_PLE_MULTIROOT=1 requires STRATA_PLE_MULTIROOT_MANIFEST";
-                return false;
-            }
+              bool io_thread, uint32_t row_bytes, bool use_multi,
+              const std::string& manifest) {
+        if (use_multi) {
             if (!multi_reader_.open(manifest, rows, row_bytes, max_inflight,
                                     cache_rows, err, io_thread)) return false;
             use_multi_ = true;
@@ -660,14 +656,17 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
     const bool alone = impl_->file->tensors().size() == 1;
     const char* multiroot_enabled = std::getenv("STRATA_PLE_MULTIROOT");
-    const bool use_multiroot = io.mode == PleIo::Direct &&
-        multiroot_enabled != nullptr && std::atoi(multiroot_enabled) != 0;
+    const bool env_multiroot_enabled = multiroot_enabled != nullptr &&
+        multiroot_enabled[0] == '1' && multiroot_enabled[1] == '\0';
     const char* multiroot_manifest = std::getenv("STRATA_PLE_MULTIROOT_MANIFEST");
-    if (use_multiroot && (multiroot_manifest == nullptr || multiroot_manifest[0] == '\0')) {
-        err = "STRATA_PLE_MULTIROOT=1 requires STRATA_PLE_MULTIROOT_MANIFEST";
+    strata::kernels::PleMultiRootSelection multiroot_selection;
+    if (!strata::kernels::resolve_ple_multiroot_options(
+            io, env_multiroot_enabled, multiroot_manifest, multiroot_selection, err)) {
         close();
         return false;
     }
+    const bool use_multiroot = multiroot_selection.enabled;
+    const std::string& resolved_multiroot_manifest = multiroot_selection.manifest;
     if (!use_multiroot && (t->offset > have || need > have - t->offset || (alone && (t->offset != 0 || need != have)))) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
@@ -695,7 +694,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->file = nullptr;
         impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
-                                impl_->rb)) {
+                                impl_->rb, use_multiroot, resolved_multiroot_manifest)) {
             close();
             return false;
         }
@@ -907,6 +906,7 @@ bool PleTable::unlock() {
 const char* PleTable::format() const { return impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+bool PleTable::multiroot_active() const { return impl_->reader.uses_multi(); }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
