@@ -165,6 +165,17 @@ int main() {
     CHECK(mr::serialize(parsed, serialized_again, err), "manifest re-serialize: %s", err.c_str());
     CHECK(serialized == serialized_again, "manifest serialization is not deterministic");
 
+#if defined(_WIN32)
+    const std::string python_packer_fixture =
+        R"PLE({"manifest_version":1,"model_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tensor_name":"per_layer_token_embd.weight","row_bytes":170,"total_rows":1,"roots":[{"root_id":"6d405bc14f199923","identity":"fs-uuid:test-root","path":"C:/ple-root","capacity_bytes":4096}],"shards":[{"root_id":"6d405bc14f199923","relative_path":"ple-shard.bin","first_row":0,"row_count":1,"byte_offset":0,"byte_length":170,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}],"expert_placements":[],"control_hash":"e54700b7ed8b62a5"})PLE";
+#else
+    const std::string python_packer_fixture =
+        R"PLE({"manifest_version":1,"model_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tensor_name":"per_layer_token_embd.weight","row_bytes":170,"total_rows":1,"roots":[{"root_id":"6d405bc14f199923","identity":"fs-uuid:test-root","path":"/tmp/ple-root","capacity_bytes":4096}],"shards":[{"root_id":"6d405bc14f199923","relative_path":"ple-shard.bin","first_row":0,"row_count":1,"byte_offset":0,"byte_length":170,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}],"expert_placements":[],"control_hash":"b35e845ab0099826"})PLE";
+#endif
+    mr::Manifest python_parsed;
+    CHECK(mr::parse(python_packer_fixture, python_parsed, err),
+          "Python packer canonical JSON fixture must pass mr::parse/validate: %s", err.c_str());
+
     mr::Manifest broken = parsed;
     broken.shards[1].first_row = 15;
     std::string ignored;
