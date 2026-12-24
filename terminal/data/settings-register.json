@@ -102081,6 +102081,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_UNIFIED_STARTUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12938,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4cca982454",
+   "first_date": "2026-12-23",
+   "since": null,
+   "last_commit": "4cca982454",
+   "last_date": "2026-12-23",
+   "status": "rollback",
+   "owner": "program",
+   "note": "Default ON (0 disables): the unified startup pass fills the GPU cache slots from the complement build's own whole-layer region reads - one drive read feeds both the GPU cache and the RAM arena; =0 restores the two-pass flow (#11036).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_USAGE_DUMP",
    "backends": [
     "sycl"
