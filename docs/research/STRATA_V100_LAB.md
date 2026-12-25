@@ -1,6 +1,6 @@
 # Strata V100 lab — разведка и план backport
 
-Срез: 2026-12-20. Цель: production alt-srv, 4× Tesla V100-SXM2-32GB (sm_70), CUDA 12, 62.6 GiB RAM, NVMe; текущий рабочий стек из задания: q4_lite engine 0.1.84 / Control 0.1.85, Qwen4-35B-A3B UD-Q4_K_XL, layer-split на 4 GPU.
+Срез: 2026-12-20. Цель: стенд 4× Tesla V100-SXM2-32GB (sm_70), CUDA 12, NVMe; текущий рабочий стек: q4_lite engine 0.1.84 / Control 0.1.85, Qwen4-35B-A3B UD-Q4_K_XL, layer-split на 4 GPU.
 
 ## Результат в двух словах
 
@@ -14,7 +14,7 @@
 - Рабочая ветка: [strata-v100-lab](https://github.com/toshiroakio/Strata/tree/strata-v100-lab).
 - Базовый `main`: commit [92a03b2](https://github.com/toshiroakio/Strata/commit/92a03b2fd022145ca6fe55fd92480606caa45b9f), его parent — upstream HEAD [1503ce9](https://github.com/Niko1221/Strata/commit/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2).
 - `patches/lwyeo-layer-split-spill-b763bb3.patch` — patch-кандидат с первоисточника, не применён к текущей main-ветке.
-- В чужие репозитории и upstream ничего не записывал. Production alt-srv не трогал, процессы не перезапускал, сборки и бенчмарки на сервере не запускал.
+- В чужие репозитории и upstream ничего не записывал. Стенд не трогал, процессы не перезапускал, сборки и бенчмарки на сервере не запускал.
 
 ## Приоритетные проблемы и решения
 
@@ -40,7 +40,7 @@
 
 ### P2. RAM pressure / PLE
 
-- У вас около 10 GiB MemAvailable, ~20 GiB system swap, PLE ~10.7 GiB pinned. Экономия RAM важна не меньше скорости.
+- Замеры стенда 4×V100: около 10 GiB MemAvailable, ~20 GiB system swap, PLE ~10.7 GiB pinned. Экономия RAM важна не меньше скорости.
 - [kinoyu-ai/Strata-CacheKV-kinoyu](https://github.com/kinoyu-ai/Strata-CacheKV-kinoyu): основной проект содержит SSD conversation cache и PLE/Ngram cache. Но его отдельная ветка [split-v100-experimental](https://github.com/kinoyu-ai/Strata-CacheKV-kinoyu/tree/split-v100-experimental) в README/docs прямо говорит, что **Split disk KV spill не реализован**; этот экспериментальный engine — отдельный binary, MTP-only, без DFlash2, parallel=1, а его тесты — 2×V100 16GB, CUDA 12.9. Не использовать эту ветку как готовый фикс P1.
 - Полезная идея kinoyu split-ветки — direct PLE row reads / bounded row cache / несколько disk roots и fixed expert placement, чтобы не держать целиком PLE table в RAM. Но конкретная экспериментальная реализация заточена под Qwen3.8-Flash-Next и отдельный split engine; переносимость в q4_lite — средняя/низкая без перепроектирования и бенчмарка.
 - Не уменьшать `--conversation-cache-mib` до нуля: по аудиту это выключает парковку целиком. Сокращение slots уменьшит RAM-пик, но увеличит cold-prefill; это эксплуатационный trade-off, не исправление spill.
@@ -62,7 +62,7 @@
 
 ### P5. Остальные форки — отбор по железу и версии
 
-| Источник | Что представляет интерес | Оценка для alt-srv |
+| Источник | Что представляет интерес | Оценка для стенда 4×V100 |
 |---|---|---|
 | [bahooo22/Strata-3060Ti](https://github.com/bahooo22/Strata-3060Ti) | KV type policy, BlockPool/GlobalPolicy, disk-backed expert LRU, ScorerIndexer, q36 per-layer arena | Средняя для policy/архитектуры; низкая для CUDA kernels, замеры 3060 Ti 8GB/Windows, sm_70 не подтверждён |
 | [gzsiang/TuringStrata](https://github.com/gzsiang/TuringStrata) | backport #9937, kqd fused prefill и GDN TC для sm_75 | Низкая для прямого sm_70 backport; высокая ценность как контрольный diff и A/B методология |
@@ -90,7 +90,7 @@
 
 ## Что не было сделано / критерии допуска
 
-- Нет доступа к локальному файловому дереву engine 0.1.84 или к alt-srv из GitHub connector, поэтому фактическая сборка, запуск unit tests и V100 benchmarks здесь не выполнялись.
+- Нет доступа к локальному файловому дереву engine 0.1.84 или к стенду из GitHub connector, поэтому фактическая сборка, запуск unit tests и V100 benchmarks здесь не выполнялись.
 - Не менялись production профили, systemd, параметры кэша, service и живые процессы.
 - Не cherry-pick-нуты NCX sm_70 commits: они уже присутствуют в текущем upstream-derived main и относятся к другой model path.
 - Patch рядом — **кандидат**, а не объявление готового production fix. Требуются compile/test на CUDA 12 sm_70 и точном q4_lite 0.1.84 source snapshot.

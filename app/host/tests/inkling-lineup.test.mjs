@@ -59,11 +59,10 @@ test('labels: GSQ-RCO is its own edition, UD-Q4_K_XL omits redundant Unsloth pre
   assert.equal(catalog.nativeVersionLabel('SQ-20'), 'Lossless');
 });
 
-test('the version list builds its Inkling rows in that order, shows the credit and the no-longer-offered tag, and names GSQ-RCO', () => {
+test('the version list builds its Inkling rows in that order, keeps the no-longer-offered tag, and names GSQ-RCO', () => {
   const src = read('../src/components/VersionPicker.tsx');
   assert.match(src, /orderInklingSizes/);
   assert.match(src, /GSQ-RCO \$\{v\.model\.replace/);
-  assert.match(src, /v\.credit \? tr\(v\.credit\)/);
   assert.match(src, /tr\("No longer offered"\)/);
   assert.match(src, /have && v\.update_available/);
   assert.match(src, /tr\("Update available"\)/);

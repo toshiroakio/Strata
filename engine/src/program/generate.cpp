@@ -659,6 +659,24 @@ const bool crash_bt_installed = [] {
 }  // namespace
 #endif
 
+// Shared CUDA/HIP bounded device drain used by conversation parking and exchange.
+// Keep the waiting host bounded: if the device cannot drain, the caller must terminate
+// rather than reclaim memory while GPU work may still be using it.
+bool device_sync_within(int dev, int ms) {
+    struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
+    auto sh = std::make_shared<Shared>();
+    std::thread([sh, dev] {
+        const bool ok = cudaSetDevice(dev) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+        std::lock_guard<std::mutex> lk(sh->mu);
+        sh->done = true;
+        sh->ok = ok;
+        sh->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> lk(sh->mu);
+    sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
+    return sh->done && sh->ok;
+}
+
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 // EXIT (kfd_quiet.hpp), integrated gfx11 under Linux only: SIGTERM / SIGINT / SIGHUP no longer end the process with kernels in flight
 // and the arena registered (the kernel's exit then evicts busy queues: reset 45 on p2006).  The handler only writes the signal's
@@ -19179,7 +19197,13 @@ int main(int argc, char** argv) {
             }
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
-            if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
+            if (segpool != nullptr || ckpt_pool.on()) {
+                if (!device_sync_within(primary_device, 5000)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: GPU did not drain within 5 s before parking; stopping rather than reclaiming live memory\n");
+                    std::fflush(stderr);
+                    std::abort();
+                }
+            }
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
             {
@@ -19360,6 +19384,30 @@ int main(int argc, char** argv) {
                     uint64_t settling = 0;
                     if (spill_writer)
                         spill_writer->for_each_held([&](const strata::core::SavedConversation& s) { settling += s.bytes(); });
+                    auto spill_wait_budget = [&]() -> int64_t {
+                        uint64_t held_bytes = 0;
+                        if (spill_writer)
+                            spill_writer->for_each_held([&](const strata::core::SavedConversation& image) {
+                                const uint64_t bytes = image.bytes();
+                                held_bytes = bytes > UINT64_MAX - held_bytes ? UINT64_MAX : held_bytes + bytes;
+                            });
+                        return strata::core::session_phase_limit_s(std::max(settling, held_bytes));
+                    };
+                    auto wait_spill_idle = [&] {
+                        if (!spill_writer) return;
+                        strata::core::progress_at("parking: waiting for the SSD tier writer");
+                        strata::core::progress_allow(spill_wait_budget());
+                        spill_writer->wait_idle();
+                        strata::core::progress_allow(0);
+                    };
+                    auto wait_spill_done = [&]() -> bool {
+                        if (!spill_writer) return false;
+                        strata::core::progress_at("parking: waiting for the SSD tier writer");
+                        strata::core::progress_allow(spill_wait_budget());
+                        const bool done = spill_writer->wait_done();
+                        strata::core::progress_allow(0);
+                        return done;
+                    };
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
                         [&]() -> size_t {
@@ -19368,7 +19416,7 @@ int main(int argc, char** argv) {
                             if (spill_writer) {   // (2c: the victim went to the background writer: its memory is back once written)
                                 {
                                     const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
-                                    spill_writer->wait_idle();
+                                    wait_spill_idle();   // (PR #11: the bounded wait beats the watchdog while it waits)
                                 }
                                 spill_reclaim();
                             }
@@ -19384,7 +19432,7 @@ int main(int argc, char** argv) {
                         (uint64_t) conversations.evictable_bytes(), settling,
                         [&]() -> bool {   // one written image at a time, so the gate admits as soon as enough is back
                             const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
-                            if (!spill_writer->wait_done()) return false;
+                            if (!wait_spill_done()) return false;   // (PR #11: the bounded wait beats the watchdog while it waits)
                             spill_reclaim();
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
                             strata::core::release_free_heap();
@@ -19457,7 +19505,11 @@ int main(int argc, char** argv) {
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
-                    if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+                    if (!device_sync_within(st->dev, 5000)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: stage %zu GPU did not drain within 5 s before parking; stopping the engine\n", k);
+                        std::fflush(stderr);
+                        std::abort();
+                    }
 #ifdef STRATA_WITH_LOOP
                     const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
 #else
@@ -28721,10 +28773,10 @@ int main(int argc, char** argv) {
                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
                             use_mtp ? &mtp.kv_state() : nullptr, swap_block_bytes, err)) {
                         // As in park_source, quiesce device work before reclaiming either pool.
-                        const cudaError_t swap_sync = cudaDeviceSynchronize();
-                        if (swap_sync != cudaSuccess) {
-                            std::printf("ERR synchronizing before conversation exchange: %s\n", cudaGetErrorString(swap_sync));
-                            return 1;
+                        if (!device_sync_within(primary_device, 5000)) {
+                            std::fprintf(stderr, "strata serve: GPU did not drain within 5 s before conversation exchange; stopping the engine\n");
+                            std::fflush(stderr);
+                            std::abort();
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         auto admit = [&](uint64_t additional) {
