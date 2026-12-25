@@ -84,6 +84,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/mtp_slim.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/expert_multiroot_manifest.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -1139,6 +1140,9 @@ struct Options {
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     std::string ple_multiroot_manifest;
+    /// Stage B: the independent expert multi-root manifest (--expert-multiroot-manifest,
+    /// STRATA_EXPERT_MULTIROOT=1).  Empty = the single-root expert path, unchanged.
+    std::string expert_multiroot_manifest;
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
@@ -4561,6 +4565,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
         else if (a == "--ple-multiroot-manifest") o.ple_multiroot_manifest = next("--ple-multiroot-manifest");
+        else if (a == "--expert-multiroot-manifest") o.expert_multiroot_manifest = next("--expert-multiroot-manifest");
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") { o.ple_inflight = std::atoi(next("--ple-inflight")); o.ple_inflight_explicit = true; }
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
@@ -6062,6 +6067,14 @@ int main(int argc, char** argv) {
         if (!std::filesystem::is_regular_file(o.ple_multiroot_manifest, manifest_ec)) {
             std::fprintf(stderr, "strata generate: PLE multi-root manifest is not a regular file: %s\n",
                          o.ple_multiroot_manifest.c_str());
+            return 2;
+        }
+    }
+    if (!o.expert_multiroot_manifest.empty()) {
+        std::error_code manifest_ec;
+        if (!std::filesystem::is_regular_file(o.expert_multiroot_manifest, manifest_ec)) {
+            std::fprintf(stderr, "strata generate: expert multi-root manifest is not a regular file: %s\n",
+                         o.expert_multiroot_manifest.c_str());
             return 2;
         }
     }
@@ -11490,6 +11503,22 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S)
     strata::core::Q4sExpertSource q4s_src;
 #endif
+    strata::core::MultiRootExpertSource multi_src;
+    // Stage B: the expert multi-root opt-in.  An explicit --expert-multiroot-manifest wins over the
+    // environment (the resolve_ple_multiroot_options precedent); STRATA_EXPERT_MULTIROOT=1 alone requires
+    // STRATA_EXPERT_MULTIROOT_MANIFEST.  Without either, expert_multiroot_enabled stays false and every
+    // line below is the unchanged single-root path.
+    const auto expert_multiroot_env = strata::core::expert_multiroot::read_environment_options();
+    const bool expert_multiroot_explicit = !o.expert_multiroot_manifest.empty();
+    const bool expert_multiroot_enabled = expert_multiroot_explicit || expert_multiroot_env.enabled;
+    const std::string expert_multiroot_manifest =
+        expert_multiroot_explicit ? o.expert_multiroot_manifest : expert_multiroot_env.manifest_path;
+    if (expert_multiroot_enabled && expert_multiroot_manifest.empty()) {
+        std::fprintf(stderr, "strata generate: %s\n",
+                     expert_multiroot_explicit ? "--expert-multiroot-manifest requires a manifest path"
+                                               : "STRATA_EXPERT_MULTIROOT=1 requires STRATA_EXPERT_MULTIROOT_MANIFEST");
+        return 2;
+    }
     strata::core::ExpertSource* srcp = nullptr;
     // #4846 (owner 11-01): the arena first, and when the RAM is still short after the wait and the give-back, the --mmap-experts source
     // for this run (o.mmap_experts is set here, before anything below sizes the experts' tier from it; nothing was sized for the arena
@@ -11561,6 +11590,24 @@ int main(int argc, char** argv) {
 #endif
     for (bool again = true; again;) {
     again = false;
+    if (expert_multiroot_enabled) {
+        // Stage B: the experts come from the independent multi-root manifest instead of the pack's single
+        // experts.bin.  The store cross-checks the manifest against the layout expert_layout_load() built
+        // from --pack above, so a manifest can only describe the pack that is actually loaded; an explicit
+        // opt-in is never silently downgraded, a failure here ends the run.  This branch runs before the
+        // Q4S and arena/file-tier branches and leaves srcp pointing at the multi-root source; everything
+        // downstream goes through the ExpertSource interface, exactly as the Q4S branch does.
+        std::string multi_err;
+        if (!multi_src.open(expert_multiroot_manifest, g.n_layers, g.n_expert, multi_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", multi_err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: experts via multi-root manifest %s (%zu roots, %zu blobs, %s)\n",
+                     expert_multiroot_manifest.c_str(), multi_src.root_count(), multi_src.blob_count(),
+                     expert_multiroot_explicit ? "--expert-multiroot-manifest" : "STRATA_EXPERT_MULTIROOT=1");
+        srcp = &multi_src;
+        break;
+    }
 #if defined(STRATA_HAVE_Q4S)
     if (strata::kernels::cpu::expert_layout().sk) {
         // Q4S (.strata v1.1/v1.2): map Section 4 directly via OS page cache (no pinned RAM duplicate copy;
