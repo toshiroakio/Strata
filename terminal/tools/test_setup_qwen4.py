@@ -103,11 +103,13 @@ class Table(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         for flag in ("qwen4-35b-a3b", "--ple", "--effort", "--loop", "--thinking", "Compact"):
             self.assertIn(flag, r.stdout)
-        self.assertIn("off|low|high|xhigh", r.stdout)
-        bad = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--effort", "medium", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        self.assertIn("off|low|medium|high|xhigh|max", r.stdout)      # 0.2.42: the choices are qwen4's EFFORTS plus glimmer's and dsv41's REASONING_LEVELS
+        # 'medium' is a valid choice since 0.2.42 (glimmer's and dsv41's reasoning levels joined qwen4's efforts in
+        # one parser list), so the refused value below is one no family accepts: the parser still names --effort only.
+        bad = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--effort", "turbo", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
         self.assertEqual(bad.returncode, 2)
         # --model UD-Q4_K_XL is accepted by the parser (the only complaint is the bad effort), and a name nobody has is refused
-        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--model", "UD-Q4_K_XL", "--effort", "medium", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--model", "UD-Q4_K_XL", "--effort", "turbo", "--yes", "--no-start"], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 2)
         self.assertIn("--effort", r.stderr)
         self.assertIn("argument --effort: invalid choice", r.stderr)               # (the usage line names every flag; the error line is the one complaint)

@@ -207,7 +207,7 @@ class EngineReading(unittest.TestCase):
                     if m.start() - (txt.rfind("\n", 0, m.start()) + 1) > text.find("//") >= 0 or text.lstrip().startswith("//"):
                         continue
                     sites.setdefault(p.relative_to(self.metal).as_posix(), []).append(pat)
-        self.assertEqual(sorted(sites), ["src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)
+        self.assertEqual(sorted(sites), ["src/dsv41/ds4_finish.cpp", "src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)   # 0.2.42: the dsv41 engine's finish step compiles the dense/moe MPP kernels too
 
     def test_each_site_is_behind_its_guard(self):
         window = self.read("src/engine/window.cpp")

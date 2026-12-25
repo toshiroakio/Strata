@@ -44,7 +44,10 @@ class MsvcEnvTests(unittest.TestCase):
             return r"C:\vc\bin\cl.exe" if name == "cl" else None
 
         def fake_exists(p):
-            return p.endswith("vswhere.exe") or p == bat
+            # msvc_env builds its paths with os.path.join, which is "/" on Linux: compare normalised, or the
+            # all-backslash name below never matches and the test only ever passed on Windows.
+            q = p.replace("\\", "/")
+            return q.endswith("vswhere.exe") or q == bat.replace("\\", "/")
 
         def fake_run(cmd, **kw):
             if isinstance(cmd, list):

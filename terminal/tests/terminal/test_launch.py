@@ -154,7 +154,12 @@ class CatalogRules(unittest.TestCase):
                                 "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated",
                                 "GSQ-RCO-Q4_K_S-abliterated", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
                                 "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M",
-                                "NVFP4", "INT4-Q4_K", "Q8_0", "BF16", "GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered; 0.2.38: Muse-Glimmer's builds are offered on a Mac too (it ships Metal): Unsloth's NVFP4 / Q8_0 / BF16, Meta's official INT4-Q4_K and ISTA-DASLab's GSQ-RCO-IQ2_XS / IQ2_S
+                                "NVFP4", "INT4-Q4_K", "Q8_0", "BF16", "GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S",
+                                # 0.2.42: Muse-Glimmer's Kujirachan CHiPS-Abliterated builds, DeepSeek-V4.1's GSQ-RCO 1.5/1_M/2_XXS and
+                                # NemoChonk's CHiPS tiers are offered on a Mac too (they ship Metal / run on the same UMA path)
+                                "CHiPS-NVFP4", "CHiPS-BF16", "CHiPS-Q8_0", "CHiPS-UD-IQ4_XS", "CHiPS-UD-Q4_K_XL", "CHiPS-UD-Q5_K_XL", "CHiPS-UD-Q6_K_XL", "CHiPS-Ultra", "CHiPS-Compact",
+                                "GSQ-RCO-CHiPS-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_S", "GSQ-RCO-CHiPS-IQ3_XXS", "GSQ-RCO-CHiPS-IQ3_S",
+                                "GSQ-RCO-IQ1_S", "GSQ-RCO-IQ1_M", "GSQ-RCO-IQ2_XXS"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered; 0.2.38: Muse-Glimmer's builds are offered on a Mac too (it ships Metal): Unsloth's NVFP4 / Q8_0 / BF16, Meta's official INT4-Q4_K and ISTA-DASLab's GSQ-RCO-IQ2_XS / IQ2_S
             self.assertLessEqual(kq, set(rows))
             self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
             self.assertEqual((rows["Q2_0"].verdict, rows["Q2_0"].words), ("slower", "may run slower"))

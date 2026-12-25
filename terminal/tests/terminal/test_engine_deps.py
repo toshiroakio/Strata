@@ -97,8 +97,13 @@ class Rule(unittest.TestCase):
     def test_windows_archive_uncovered_flags_missing_amdhip64_and_glimmer_verify_enforces_zero_blas(self):
         import io
         import tarfile
-        sys.path.insert(0, str(ROOT.parent / "tools" / "packaging" / "glimmer"))
-        import verify_pkg as glimmer_verify  # noqa: E402
+        # Load the glimmer verify_pkg by file path: five verify_pkg.py files share one module name (glimmer/dsv41/ling32/
+        # nemochonk/release-manifest) and another test may have cached its own under sys.modules["verify_pkg"] already.
+        import importlib.util
+        sys.modules.pop("verify_pkg", None)
+        _spec = importlib.util.spec_from_file_location("glimmer_verify", ROOT.parent / "tools" / "packaging" / "glimmer" / "verify_pkg.py")
+        glimmer_verify = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(glimmer_verify)
         ver = glimmer_verify.source_version() or "0.1.91"
 
         def make_tar(path: Path, entries: dict[str, bytes]) -> None:

@@ -181,8 +181,15 @@ class TestLoopbackTransport(unittest.TestCase):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(0.5)
             try:
-                with self.assertRaises(OSError):
+                try:
                     s.connect(("203.0.113.1", port))
+                except OSError:
+                    pass                       # refused, unreachable or timed out: the listener is not there
+                else:
+                    # A box whose network accepts every connect() itself (a transparent proxy) answers without an error;
+                    # the listener is still loopback-only, so no conversation can happen on it: nothing may arrive.
+                    with self.assertRaises(OSError):
+                        s.recv(1)              # times out: the outside address never reached the listener
             finally:
                 s.close()
         finally:
