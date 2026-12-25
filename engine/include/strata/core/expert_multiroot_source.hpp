@@ -47,10 +47,19 @@ namespace strata::core {
 /// so the ExpertSource blob_stable default and the note_async_read no-op are both correct here.
 class MultiRootExpertStore {
 public:
-    MultiRootExpertStore() = default;
+    // pImpl discipline: every special member that can touch impl_ is declared here and defined in
+    // the .cpp after the complete Impl type.  A defaulted constructor defined inline here would
+    // instantiate ~unique_ptr<Impl> in every TU (exception cleanup path: impl_ is destroyed when a
+    // later member's construction throws), and that needs sizeof(Impl) - which is an incomplete
+    // type outside the .cpp (the CUDA/HIP gcc-13 build of generate.cpp failed on exactly this).
+    MultiRootExpertStore();
     ~MultiRootExpertStore();
     MultiRootExpertStore(const MultiRootExpertStore&) = delete;
     MultiRootExpertStore& operator=(const MultiRootExpertStore&) = delete;
+    // Non-movable by design: the store owns live mappings and generate.cpp holds it as a local and
+    // passes it by pointer; an explicit delete keeps that intent visible (rule of five).
+    MultiRootExpertStore(MultiRootExpertStore&&) = delete;
+    MultiRootExpertStore& operator=(MultiRootExpertStore&&) = delete;
 
     /// Load and validate the manifest at `manifest_path`, check its geometry against `n_layers` /
     /// `n_expert` and the loaded `layout`, resolve every root path and blob file, optionally verify

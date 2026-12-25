@@ -179,6 +179,10 @@ struct MultiRootExpertStore::Impl {
     bool opened = false;
 };
 
+// Out-of-line default constructor: its cleanup path (destroying impl_ if a later member throws)
+// instantiates ~unique_ptr<Impl>, which needs the complete Impl type defined above.
+MultiRootExpertStore::MultiRootExpertStore() = default;
+
 MultiRootExpertStore::~MultiRootExpertStore() { close(); }
 
 bool MultiRootExpertStore::open(const std::string& manifest_path, int64_t n_layers, int64_t n_expert,
