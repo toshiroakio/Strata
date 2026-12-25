@@ -151,5 +151,10 @@
  "nc03": "Imágenes: se leen en el procesador (necesita ~1,6 GiB de RAM)",
  "nc04": "Imágenes: se leen en la tarjeta gráfica (usa ~1,6 GiB de memoria de vídeo)",
  "nc05": "Aún no disponible aquí",
- "nc06": "El modelo recibe la memoria de la tarjeta menos este número, para otras aplicaciones. Vacío (el valor predeterminado) le da toda la tarjeta."
+ "nc06": "El modelo recibe la memoria de la tarjeta menos este número, para otras aplicaciones. Vacío (el valor predeterminado) le da toda la tarjeta.",
+ "nc07": "Recomendado · 99,9 % de calidad base",
+ "nc08": "Casi sin pérdidas · 99,8 % de calidad base",
+ "nc09": "Equilibrado · 98,7 % de calidad (~95 % en 32 GB de VRAM)",
+ "nc10": "Compacto · cabe en 32 GB de VRAM",
+ "nc11": "Recomendado · 26,2 GiB, cabe sin problema en 32 GB de VRAM"
 }
