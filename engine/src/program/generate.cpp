@@ -11563,8 +11563,7 @@ int main(int argc, char** argv) {
         // Q4S and arena/file-tier branches and leaves srcp pointing at the multi-root source; everything
         // downstream goes through the ExpertSource interface, exactly as the Q4S branch does.
         std::string multi_err;
-        if (!multi_src.open(expert_multiroot_manifest, g.n_layers, g.n_expert,
-                            strata::kernels::cpu::expert_layout(), multi_err)) {
+        if (!multi_src.open(expert_multiroot_manifest, g.n_layers, g.n_expert, multi_err)) {
             std::fprintf(stderr, "strata generate: %s\n", multi_err.c_str());
             return 1;
         }

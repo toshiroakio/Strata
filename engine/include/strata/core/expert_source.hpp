@@ -1665,6 +1665,9 @@ public:
     const uint8_t* blob(int64_t layer, int64_t expert) override { return store_.blob(layer, expert); }
     int64_t reads() const override { return store_.reads(); }
 
+    size_t root_count() const { return store_.root_count(); }
+    size_t blob_count() const { return store_.blob_count(); }
+
 private:
     MultiRootExpertStore store_;
 };

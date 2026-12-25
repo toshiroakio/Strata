@@ -233,7 +233,7 @@ bool MultiRootExpertStore::open(const std::string& manifest_path, int64_t n_laye
 
     for (size_t bi = 0; bi < im.manifest.blobs.size(); ++bi) {
         const expert_multiroot::Blob& blob = im.manifest.blobs[bi];
-        const uint64_t want = layout.blob_bytes((int64_t) blob.layer, (int64_t) blob.expert);
+        const uint64_t want = layout.blob_bytes((int64_t) blob.layer);
         if (blob.byte_length != want) {
             char buf[400];
             std::snprintf(buf, sizeof buf,
