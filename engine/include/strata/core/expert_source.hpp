@@ -28,6 +28,7 @@
 #endif
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/expert_multiroot_source.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -1619,6 +1620,55 @@ private:
 #endif
 };
 #endif
+
+/// Stage B: the expert multi-root ExpertSource adapter (opt-in behind STRATA_EXPERT_MULTIROOT=1).
+///
+/// A thin shell over MultiRootExpertStore (expert_multiroot_source.hpp): the store loads, validates and
+/// maps the independent expert manifest (expert_multiroot_manifest.hpp v1); this class only adapts it to
+/// the ExpertSource contract generate.cpp dispatches through.  blob() returns pointers into the store's
+/// read-only mappings, so they stay valid until close() - the blob_stable default and the note_async_read
+/// no-op are both correct here.  open() fills model_inputs() with every distinct backing file the store
+/// mapped, so the session fingerprint and page-cache dropping see all root files instead of the single
+/// experts.bin the nullptr-source fallback would add.
+///
+/// The store is host-only; this adapter is header-only so every engine build that compiles
+/// expert_source.cpp also compiles it (there is no separate translation unit to keep in the build lists).
+class MultiRootExpertSource : public ExpertSource {
+public:
+    MultiRootExpertSource() = default;
+    ~MultiRootExpertSource() override { close(); }
+    MultiRootExpertSource(const MultiRootExpertSource&) = delete;
+    MultiRootExpertSource& operator=(const MultiRootExpertSource&) = delete;
+
+    /// Load the manifest at `manifest_path` for the (n_layers, n_expert) geometry of the loaded
+    /// expert_layout().  Returns false and sets `err` on any failure; the source stays closed.
+    bool open(const std::string& manifest_path, int64_t n_layers, int64_t n_expert, std::string& err) {
+        if (!store_.open(manifest_path, n_layers, n_expert, strata::kernels::cpu::expert_layout(), err)) {
+            close();
+            return false;
+        }
+        // What model_inputs() returns, and why it is not record_inputs(): the experts are no longer one
+        // mapped experts.bin but the manifest's distinct backing files, one entry per file.
+        inputs_.clear();
+        inputs_.reserve(store_.opened_files().size());
+        for (const std::string& file : store_.opened_files())
+            inputs_.emplace_back("expert multiroot blob file", file);
+        return true;
+    }
+
+    /// Release every mapping.  Safe to call on a closed source; the destructor calls it.
+    void close() {
+        store_.close();
+        inputs_.clear();
+    }
+
+    const uint8_t* blob(int64_t layer, int64_t expert) override { return store_.blob(layer, expert); }
+    int64_t reads() const override { return store_.reads(); }
+
+private:
+    MultiRootExpertStore store_;
+};
+
 /// Fills `dst` (lay.total bytes, the experts.bin layout) from the GGUF files, one role at a time.
 /// `unbuffered`: each chunk read past the file cache (Windows); `ready`: layer l is written only once
 /// *ready > l + 1 (an arena that is still being registered).

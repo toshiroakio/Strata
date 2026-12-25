@@ -15150,22 +15150,48 @@
    "parse": "flag",
    "default_state": "off",
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/core/expert_multiroot_manifest_test.cpp",
+     "line": 82
+    },
+    {
+     "file": "engine/src/core/expert_multiroot_manifest_test.cpp",
+     "line": 87
+    },
+    {
+     "file": "engine/src/core/expert_multiroot_manifest_test.cpp",
+     "line": 93
+    },
+    {
+     "file": "engine/src/core/expert_multiroot_manifest_test.cpp",
+     "line": 98
+    }
+   ],
    "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 15,
+     "value": "os.environ[\"STRATA_EXPERT_MULTIROOT\"]"
+    }
+   ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/research/v100-ple-multiroot-experts.md:221"
+    "docs/research/v100-ple-multiroot-experts.md:221",
+    "docs/research/v100-ple-multiroot-experts.md:269"
    ],
    "first_commit": null,
    "first_date": null,
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "research",
+   "status": "opt-in",
    "owner": "q4lite",
-   "note": "[batch 10, Stage A] Reserved opt-in gate. Read only by the host-side manifest options accessor; no production expert source is wired in this batch. Stage B is deferred pending the engine-hang investigation."
+   "note": "[Stage B] Opt-in gate: with the exact string 1 (or an explicit --expert-multiroot-manifest) the engine serves experts from the independent multi-root manifest (expert_multiroot_manifest.hpp v1) instead of the pack's single experts.bin. Without either, the single-root path is unchanged. Reserved in batch 10 (Stage A); wired in Stage B (expert_multiroot_source.cpp, generate.cpp)."
   },
   {
    "name": "STRATA_EXPERT_MULTIROOT_MANIFEST",
@@ -15183,10 +15209,31 @@
    "parse": "string",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/core/expert_multiroot_manifest_test.cpp",
+     "line": 83
+    },
+    {
+     "file": "engine/src/core/expert_multiroot_manifest_test.cpp",
+     "line": 88
+    },
+    {
+     "file": "engine/src/core/expert_multiroot_manifest_test.cpp",
+     "line": 99
+    }
+   ],
    "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 17,
+     "value": "os.environ[\"STRATA_EXPERT_MULTIROOT_MANIFEST\"]"
+    }
+   ],
    "launch_reads": [],
    "doc_mentions": [
     "docs/research/v100-ple-multiroot-experts.md:222"
@@ -15196,9 +15243,48 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "research",
+   "status": "opt-in",
    "owner": "q4lite",
-   "note": "[batch 10, Stage A] Path to the independent expert-storage manifest, read only by the host-side options accessor. No production source consumes it yet; Stage B is deferred pending the engine-hang investigation."
+   "note": "[Stage B] Path to the independent expert-storage manifest, read by the host-side options accessor and the generate.cpp wiring; an explicit --expert-multiroot-manifest wins over it. Required when STRATA_EXPERT_MULTIROOT=1 without the CLI flag. Reserved in batch 10 (Stage A); wired in Stage B."
+  },
+  {
+   "name": "STRATA_EXPERT_MULTIROOT_VERIFY_HASHES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_multiroot_source.cpp",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 19,
+     "value": "os.environ[\"STRATA_EXPERT_MULTIROOT_VERIFY_HASHES\"]"
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "[Stage B] Opt-in streaming SHA-256 verification of each expert blob's logical byte extent at MultiRootExpertStore::open (expert_multiroot_source.cpp); the page padding is excluded. Off by default: hashing tens of GB per open is a deliberate operator choice, mirroring STRATA_PLE_MULTIROOT_VERIFY_HASHES."
   },
   {
    "name": "STRATA_EXPERT_NIBBLE",

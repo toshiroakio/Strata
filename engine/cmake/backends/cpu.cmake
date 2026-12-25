@@ -26,6 +26,14 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(expert_multiroot_manifest_test PRIVATE include)
   target_compile_features(expert_multiroot_manifest_test PRIVATE cxx_std_17)
   add_test(NAME expert_multiroot_manifest_test COMMAND expert_multiroot_manifest_test)
+  # The Stage B expert multi-root store: manifest load, root resolution, extent checks, opt-in SHA-256
+  # (host-only; the ExpertSource adapter around it is compiled in the engine builds only).
+  add_executable(expert_multiroot_source_test
+    src/core/expert_multiroot_source_test.cpp
+    src/core/expert_multiroot_source.cpp)
+  target_include_directories(expert_multiroot_source_test PRIVATE include)
+  target_compile_features(expert_multiroot_source_test PRIVATE cxx_std_17)
+  add_test(NAME expert_multiroot_source_test COMMAND expert_multiroot_source_test)
   add_executable(ple_multiroot_options_test src/kernels/ple_multiroot_options_test.cpp)
   target_include_directories(ple_multiroot_options_test PRIVATE include)
   target_compile_features(ple_multiroot_options_test PRIVATE cxx_std_17)
