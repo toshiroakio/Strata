@@ -431,13 +431,6 @@ public:
         e.serial = serial; e.file = f; e.parts = parts;
         bool ok = true;
         uint64_t written = 0;
-        // PR #11 (fork fix): the watchdog must see the tier write moving - beat it on every progress report of every
-        // spill write, then run the callback the call or the tier's own options set, if any.
-        const SessionProgress prior_progress = wopts.progress;
-        wopts.progress = [prior_progress](uint64_t done, uint64_t total) {
-            progress_beat();
-            if (prior_progress) prior_progress(done, total);
-        };
         for (size_t k = 0; ok && k < parts; ++k) {   // (session_file_write writes the image it is given, not its stage images)
             size_t n = 0;
             ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error, wopts);
