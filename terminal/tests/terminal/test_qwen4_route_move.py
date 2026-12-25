@@ -260,11 +260,14 @@ class TheMove(Fixture):
 
     def test_pictures_stay_on_with_the_reader_of_the_engine_and_the_1024_budget(self):
         with declares(*TIER_ENGINE), self.fake_prepare():
-            res = self.move()
+            res = self.move(vram_gib=24.0)  # The default 12 GiB fixture now selects the CPU reader.
         self.assertTrue(res["moved"], res)
         out = self.read()
         mp = F.main_paths(self.folder, "Compact")
-        self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": True, "max_tokens": setup.VISION["gpu"]["max_tokens"]})
+        # 0.2.37's reader rule (GPU_MIN_VRAM_GB, pinned by test_qwen4_cuda_vision_default.py): the fixture's discrete card holds under 23 GB, so the
+        # moved section reads pictures on the CPU reader (gpu: False) -- and still keeps the 1024 budget: qwen4_main_vision_tokens gives any non-GPU
+        # reader the Qwen4 default, a picture the q4-lite engine read at 1024 tokens does not get less on the main route.
+        self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": False, "max_tokens": setup.VISION["gpu"]["max_tokens"]})
         self.assertEqual(out["vision"]["max_tokens"], 1024)
         self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")
         self.assertEqual(self.prepared[0]["vision"], self.vision, "the picture file the config named is the one converted")
@@ -281,14 +284,18 @@ class TheMove(Fixture):
         cfg = self.config()
         cfg["args"] = cfg["args"][:-2]
         cfg["args_written"] = list(cfg["args"])
-        self.write(cfg)
-        with declares(*TIER_ENGINE), self.fake_prepare():
-            res = self.move(reader=None)
-        self.assertTrue(res["moved"], res)
-        out = self.read()
-        self.assertNotIn("vision", out)
-        self.assertNotIn("--vision", out["args"])
-        self.assertIsNone(self.prepared[0]["vision"])
+        # The text-only CLI move passes no reader. An injected reader must not change the choice.
+        with declares(*TIER_ENGINE), self.fake_prepare(), mock.patch.dict(F.FILES, {F.VISION_FILE: (self.vision.stat().st_size, "")}):
+            for reader in (None, self.reader):
+                with self.subTest(reader=reader):
+                    self.write(cfg)
+                    self.prepared.clear()
+                    res = self.move(reader=reader)
+                    self.assertTrue(res["moved"], res)
+                    self.assertIsNone(self.prepared[0]["vision"])
+                    out = self.read()
+                    self.assertNotIn("vision", out)
+                    self.assertNotIn("--vision", out["args"])
 
     def test_the_picture_reader_that_does_not_come_out_is_a_failure_not_a_move_without_pictures(self):
         before = self.cfg_path.read_bytes()

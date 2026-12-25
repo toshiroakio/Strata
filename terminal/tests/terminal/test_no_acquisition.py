@@ -52,6 +52,7 @@ NETWORK_ALLOWED = {
 #: Modules that import the installer on purpose, with the explicit command that reaches them.
 INSTALLER_IMPORT_ALLOWED = {
     "strata_control/calibration.py": "`strata engine calibrate`: an explicit tuning command, imports setup lazily",
+    "strata_control/updater.py": "`strata update`: the single-pass update's config-refresh step calls setup.refresh_untouched_config on untouched stale run configs, imported lazily inside the step (0.2.38)",
 }
 
 SERVING_DIRS = ("serve", "strata_cli", "strata_control")

@@ -2,6 +2,7 @@ name: Fork engine build (q4_lite / CUDA 12 / sm_70)
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '**.md', 'patches/**']
   workflow_dispatch:
     inputs:
       ref:          { description: 'git ref (пусто = текущий)', required: false, default: '' }
@@ -12,7 +13,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: fork-engine-build
+  group: fork-engine-build-${{ github.ref }}
   cancel-in-progress: false
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -117,6 +118,38 @@ jobs:
         with:
           name: terminal-linux-x86_64
           path: artifacts/
+      - name: Restore the execute bits the artifact extraction drops
+        run: |
+          set -euo pipefail
+          # actions/upload-artifact stores the execute bits in the artifact zip (the engine zip carries strata
+          # and strata-vision as 0755 -- verified for run 51051756979 by downloading that artifact), but
+          # actions/download-artifact extracts without them: the files arrive 0644, feed_tool._mode copies the
+          # on-disk bit into the release tar, and pack-engine then refuses the package (elf_check: "strata-vision:
+          # mode 0o644 in the archive, it must be executable (0o755)"), failing every push. Restore the bits
+          # before any pack step, on the class elf_check enforces: the manifest's entrypoint and every top-level
+          # ELF / Mach-O file that is not a library. Libraries keep 0644 (elf_check does not require their bit).
+          # The terminal bundle needs no such pass: it travels as one tar.gz whose modes tar -xzf restores.
+          ENG_JSON=$(find pkg -name engine-component.json -print -quit)
+          if [ -z "$ENG_JSON" ]; then echo "::error::no engine-component.json found under pkg/"; exit 1; fi
+          python3 - "$(dirname "$ENG_JSON")" <<'PY'
+          import json, os, stat, sys
+          sys.path.insert(0, os.path.join(os.getcwd(), "tools", "packaging"))
+          import elf_check
+          root = sys.argv[1]
+          entrypoint = json.load(open(os.path.join(root, "engine-component.json")))["entrypoint"]
+          fixed = []
+          for name in sorted(os.listdir(root)):
+              path = os.path.join(root, name)
+              if not os.path.isfile(path) or ".so" in name or name.endswith(".dylib"):
+                  continue
+              with open(path, "rb") as stream:
+                  head = stream.read(4)
+              program = name == entrypoint or head == b"\x7fELF" or head in elf_check.MACHO_MAGICS
+              if program and not (os.stat(path).st_mode & stat.S_IXUSR):
+                  os.chmod(path, 0o755)
+                  fixed.append(name)
+          print("restored the execute bit on:", ", ".join(fixed) if fixed else "(nothing: every program was already executable)")
+          PY
       - name: Write the signing key from the secret and rebuild the public half
         env:
           STRATA_FEED_KEY: ${{ secrets.STRATA_FEED_KEY }}

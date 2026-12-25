@@ -197,7 +197,7 @@ class OnAMac(unittest.TestCase):
         self.assertIn("def mac_ling32_setup(a)", text)
         self.assertIn("return install_ling32_air(a, a.family or ling32_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)", text)
         at = text.index("if sys.platform == \"darwin\":\n        if a.family in HY4_FAMILIES")
-        block = text[at:at + 900]
+        block = text[at:at + 1600]          # the Mac dispatch block grows with every family (0.2.38 added Glimmer and Qwen4 ahead of it): the window must still reach mac_control_setup (912 chars from the anchor)
         self.assertLess(block.index("return mac_ling32_setup(a)"), block.index("return mac_control_setup(a)"), "Ling goes before the Qwen-only Control path")
         self.assertIn("and not _ling_ask:", text, "`strata setup` on a Mac does not send Ling to metal/setup_mac.py")
 
