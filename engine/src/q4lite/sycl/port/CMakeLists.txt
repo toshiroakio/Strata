@@ -56,6 +56,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/platform/memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
   ${engine_root}/src/ngram/ple_reader.cpp
+  ${engine_root}/src/ngram/ple_multiroot_reader.cpp
   ${_ling}/ling32_vision.cpp
   q4_file.cpp
   q4_ple.cpp

@@ -121,7 +121,7 @@ set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${STRATA_ROOT}/src/hy4flash_gguf/geometry.cpp ${STRATA_ROOT}/src/hy4flash_gguf/engram.cpp
   ${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp ${STRATA_ROOT}/src/hy4flash_gguf/sampler.cpp
   ${STRATA_ROOT}/src/kernels/ngram.cpp ${STRATA_ROOT}/src/ngram/ple_reader.cpp
-  ${STRATA_ROOT}/src/platform/direct_file.cpp ${STRATA_ROOT}/src/platform/memory.cpp
+  ${STRATA_ROOT}/src/ngram/ple_multiroot_reader.cpp ${STRATA_ROOT}/src/platform/direct_file.cpp ${STRATA_ROOT}/src/platform/memory.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/stream.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/dispatch.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/model.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/experts.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/engram.cpp
@@ -225,7 +225,8 @@ set(STRATA_METAL_HOST_SOURCES
   ${S}/core/conversation_snapshot.cpp ${S}/core/conversation_state.cpp ${S}/core/conversation_memory.cpp
   ${S}/core/peer_experts.cpp ${S}/core/arch_defaults.cpp ${S}/core/vmm.cpp ${S}/core/conversation_file.cpp
   ${S}/core/shared_kv_pool.cpp ${S}/core/cpu_moe_pool.cpp
-  ${S}/kernels/ngram.cpp ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
+  ${S}/kernels/ngram.cpp ${S}/ngram/ple_reader.cpp ${S}/ngram/ple_multiroot_reader.cpp
+  ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
   ${S}/prefill/prefill.cpp ${S}/prefill/moe_fp8_mxf_tc_absent.cpp
   ${S}/spec/suffix_drafter.cpp ${S}/spec/pack_bpe_codec.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
@@ -244,7 +245,7 @@ add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)
 # `strata --version`: the release script passes the engine version (tools/packaging/mac/build_engine.sh: -DSTRATA_METAL_VERSION=<version>-metal), as the
 # other backends take theirs from the build; a plain cmake build keeps the default below.
-set(STRATA_METAL_VERSION "0.1.92.1-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
+set(STRATA_METAL_VERSION "0.1.94.1-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
 set(STRATA_WINDOW_MAX_T "8" CACHE STRING "rows of a Metal verify / batch window: 8, 16, 32, or 64")
 target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="${STRATA_METAL_VERSION}")
 if(STRATA_WINDOW_MAX_T STREQUAL "16" OR STRATA_WINDOW_MAX_T STREQUAL "32" OR STRATA_WINDOW_MAX_T STREQUAL "64")
@@ -268,6 +269,13 @@ add_executable(metal_shared_kv_gate_test tests/shared_kv_gate_test.cpp)
 target_link_libraries(metal_shared_kv_gate_test PRIVATE strata_metal_host)
 add_test(NAME metal_shared_kv_gate COMMAND metal_shared_kv_gate_test)
 set_tests_properties(metal_shared_kv_gate PROPERTIES ENVIRONMENT "STRATA_SHARED_KV_POOL=1")
+
+# Host-only PLE multi-root manifest, placement and ticket-accounting checks.
+add_executable(ple_multiroot_test ${S}/ngram/ple_multiroot_test.cpp)
+target_compile_features(ple_multiroot_test PRIVATE cxx_std_17)
+target_link_libraries(ple_multiroot_test PRIVATE strata_metal_host)
+add_test(NAME ple_multiroot_test COMMAND ple_multiroot_test)
+set_tests_properties(ple_multiroot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 add_library(strata_metal_kernels STATIC ${STRATA_METAL_ENGINE_SOURCES})
 target_include_directories(strata_metal_kernels PRIVATE src ${STRATA_ROOT}/third_party/ggml)

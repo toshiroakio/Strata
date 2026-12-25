@@ -5488,6 +5488,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BMG_GGUF_FUSED_GU",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 5184,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:509"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to disable fused gate/up, SwiGLU and hidden quantization for resident Qwen4 GGUF INT8 prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BMG_GGUF_KQ_PANELS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 6546,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:510"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to use the original oneMKL path for resident Qwen4 GGUF Q2_K and Q3_K expert panels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BMG_MMVF_SG16",
    "backends": [
     "sycl"
@@ -9998,7 +10058,19 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
-     "line": 808,
+     "line": 914,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
+     "line": 950,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 222,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -15063,6 +15135,108 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_I8_KQUANTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8340,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1372",
+    "docs/DETAILS.md:1373"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "1 enables Q3_K and 2 enables both Q3_K and Q2_K gate/up and down for tiled int8 prompt experts in CUDA and HIP q4_lite builds at 2048 x 512. Off by default. Tiles 2 to 4 only. May change answers. The usual routing, exact modes and Q4_K down restrictions still apply.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EXPERT_MULTIROOT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/expert_multiroot_manifest.hpp",
+     "line": 60,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:221"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "[batch 10, Stage A] Reserved opt-in gate. Read only by the host-side manifest options accessor; no production expert source is wired in this batch. Stage B is deferred pending the engine-hang investigation."
+  },
+  {
+   "name": "STRATA_EXPERT_MULTIROOT_MANIFEST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/expert_multiroot_manifest.hpp",
+     "line": 61,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:222"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "q4lite",
+   "note": "[batch 10, Stage A] Path to the independent expert-storage manifest, read only by the host-side options accessor. No production source consumes it yet; Stage B is deferred pending the engine-hang investigation."
+  },
+  {
    "name": "STRATA_EXPERT_NIBBLE",
    "backends": [
     "cuda-hip"
@@ -19262,6 +19436,105 @@
    "status": "research",
    "owner": "sycl/prefill",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GLIMMER_NO_W2_KV5",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/sycl/glimmer_sycl_w2_kv5.hpp",
+     "line": 55,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "357f3ec3eb",
+   "first_date": "2026-12-24",
+   "since": "v0.2.42",
+   "last_commit": "357f3ec3eb",
+   "last_date": "2026-12-24",
+   "status": "rollback",
+   "owner": "glimmer/sycl",
+   "note": "Default ON on Xe2 BMG (G31/G21): Wave-2 GRF128 KV Q5_0 attention in glimmer SYCL; set to 1 to fall back to the previous KV5 path. Added upstream in v0.2.42 (357f3ec3e).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GLIMMER_NO_W2_NORM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/sycl/glimmer_sycl_w2_norm.hpp",
+     "line": 34,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "357f3ec3eb",
+   "first_date": "2026-12-24",
+   "since": "v0.2.42",
+   "last_commit": "357f3ec3eb",
+   "last_date": "2026-12-24",
+   "status": "rollback",
+   "owner": "glimmer/sycl",
+   "note": "Default ON on Xe2+: fused Wave-2 norm/Q8_1 in glimmer SYCL; set to 1 to disable. Added upstream in v0.2.42 (357f3ec3e).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GLIMMER_NO_W2_PREFILL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/glimmer/sycl/glimmer_sycl_w2_prefill.hpp",
+     "line": 866,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d1bf24b9b5",
+   "first_date": "2026-12-24",
+   "since": "v0.2.42",
+   "last_commit": "d1bf24b9b5",
+   "last_date": "2026-12-24",
+   "status": "rollback",
+   "owner": "glimmer/sycl",
+   "note": "Default ON: Wave-2 Xe2 Q4_K/Q5_K/Q6_K prefill v2 in glimmer SYCL; set to 1 to disable. Added upstream in v0.2.42 (d1bf24b9b).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68632,6 +68905,131 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_MULTIROOT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/ngram.cpp",
+     "line": 658,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 8,
+     "value": "os.environ[\"STRATA_PLE_MULTIROOT\"]"
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:65",
+    "docs/research/v100-ple-multiroot-experts.md:66",
+    "docs/research/v100-ple-multiroot-experts.md:68"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "Opt-in PLE multi-root Direct reader; unset is off and the default single-root path is unchanged."
+  },
+  {
+   "name": "STRATA_PLE_MULTIROOT_MANIFEST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/ngram.cpp",
+     "line": 661,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 10,
+     "value": "os.environ[\"STRATA_PLE_MULTIROOT_MANIFEST\"]"
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:66"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "Absolute path to the PLE multi-root manifest; used only with STRATA_PLE_MULTIROOT=1 in Direct mode."
+  },
+  {
+   "name": "STRATA_PLE_MULTIROOT_VERIFY_HASHES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/ngram/ple_multiroot_reader.cpp",
+     "line": 26,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/strata_cli/launch/ple_multiroot_env.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/strata_cli/launch/ple_multiroot_env.py",
+     "line": 12,
+     "value": "os.environ[\"STRATA_PLE_MULTIROOT_VERIFY_HASHES\"]"
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/v100-ple-multiroot-experts.md:253"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "Opt-in streaming SHA-256 verification of each PLE shard's logical byte extent; off by default to avoid hashing large files at startup."
+  },
+  {
    "name": "STRATA_PLE_PROBE",
    "backends": [
     "cuda-hip",
@@ -98679,6 +99077,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_PROMPT_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/qwen4_bmg.hpp",
+     "line": 56,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:50"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to restore the previous Qwen4 GGUF prompt paths for the hyper-connection mix, Q4_K expert down projection and DFlash 2 context projections on Battlemage.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_QSA",
    "backends": [
     "sycl"
@@ -101979,6 +102407,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_UNIFIED_STARTUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12938,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4cca982454",
+   "first_date": "2026-12-23",
+   "since": null,
+   "last_commit": "4cca982454",
+   "last_date": "2026-12-23",
+   "status": "rollback",
+   "owner": "program",
+   "note": "Default ON (0 disables): the unified startup pass fills the GPU cache slots from the complement build's own whole-layer region reads - one drive read feeds both the GPU cache and the RAM arena; =0 restores the two-pass flow (#11036).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_USAGE_DUMP",
    "backends": [
     "sycl"
@@ -103664,6 +104125,39 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:1541), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_W2_B70",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/b70_xmx_esimd.dp.cpp",
+     "line": 1006,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0dbc5b13dc",
+   "first_date": "2026-12-24",
+   "since": "v0.2.42",
+   "last_commit": "0dbc5b13dc",
+   "last_date": "2026-12-24",
+   "status": "rollback",
+   "owner": "sycl/kernels",
+   "note": "Default ON (0 disables): Wave-2 Xe2 GRF128 verify GEMM, fused norm/Q8_1 and kBiasBits MoE for q4-lite on B70; =0 restores the previous path. Added upstream in v0.2.42 (0dbc5b13d).",
    "retire_after": "",
    "retired_in": ""
   },

@@ -377,7 +377,7 @@ endforeach()
 if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the loop adapter entry points
   list(APPEND _kernel_files src/kernels/loop_adapter_stub.cpp)
 endif()
-strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
+strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/ngram/ple_multiroot_reader.cpp src/platform/direct_file.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
@@ -607,6 +607,13 @@ target_link_libraries(b70_xmx_parity PRIVATE strata_kernels)
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
+  # Host-only PLE multi-root manifest, placement and direct-I/O ticket accounting.
+  add_executable(ple_multiroot_test ${STRATA_ROOT}/src/ngram/ple_multiroot_test.cpp)
+  target_include_directories(ple_multiroot_test PRIVATE ${STRATA_ROOT}/include)
+  target_compile_features(ple_multiroot_test PRIVATE cxx_std_17)
+  target_link_libraries(ple_multiroot_test PRIVATE strata_kernels)
+  add_test(NAME ple_multiroot_test COMMAND ple_multiroot_test)
+  set_tests_properties(ple_multiroot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
   add_executable(kq_group_test src/prefill/kq_group_test.cpp)
@@ -734,9 +741,18 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(gdn_parity PRIVATE strata_prefill)  # prefill recurrence variant tests
   add_test(NAME prefill_gdn_parity COMMAND gdn_parity --selftest --prefill-only)
   if(_q4s_gdn_c16)
+    if(_i8_esimd)
+      add_executable(qwen4_gguf_i8_parity src/prefill/qwen4_gguf_i8_parity.cpp)
+      target_link_libraries(qwen4_gguf_i8_parity PRIVATE strata_prefill strata_engine strata_kernels)
+      add_test(NAME qwen4_gguf_i8_parity COMMAND qwen4_gguf_i8_parity)
+      set_tests_properties(qwen4_gguf_i8_parity PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     add_executable(qwen4_prompt_projections_test src/prefill/qwen4_prompt_projections_test.cpp)
     target_compile_definitions(qwen4_prompt_projections_test PRIVATE STRATA_HAS_QWEN4_GDN_C16=1)
     target_link_libraries(qwen4_prompt_projections_test PRIVATE strata_prefill)
+    if(_expert_tla_enabled AND _qwen4_bmg_aot AND NOT STRATA_SYCL_NO_ONEMKL)
+      target_compile_definitions(qwen4_prompt_projections_test PRIVATE STRATA_HAS_TLA_HC_UPMIX=1)
+    endif()
     add_test(NAME qwen4_prompt_projections_parity COMMAND qwen4_prompt_projections_test)
     set_tests_properties(qwen4_prompt_projections_parity PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(qwen4_qsa_prompt_test src/prefill/qwen4_qsa_prompt_test.cpp)
