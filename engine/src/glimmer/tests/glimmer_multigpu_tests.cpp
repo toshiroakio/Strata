@@ -1,0 +1,488 @@
+// engine/src/glimmer/tests/glimmer_multigpu_tests.cpp
+// Pure host unit tests for the contiguous multi-GPU layer placement solver in
+// glimmer_multigpu.hpp (step 1 of the 4-GPU work). No CUDA, no model, no engine:
+// only the header's dynamic program. Correctness is checked three ways:
+//   1. structural invariants of the returned partition (contiguous cover),
+//   2. an independent brute-force minimax oracle on small cases,
+//   3. hand-computed expectations for targeted scenarios (fixed-byte overhead,
+//      one huge layer, a starved card, refusals, validation, overflow).
+
+#include "glimmer_multigpu.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace strata::glimmer;
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool cond, const char* msg, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] line %d: %s\n", line, msg);
+        ++g_fails;
+    }
+}
+
+#define CHECK(c, m) check((c), (m), __LINE__)
+
+using UArr = std::array<uint64_t, kGlimmerMaxMultiGpu>;
+
+// Build a per-device array from up to 4 values; unused slots stay 0.
+UArr mk_u(uint64_t a, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+    return UArr{{a, b, c, d}};
+}
+
+bool has_substring(const std::string& hay, const char* needle) {
+    return hay.find(needle) != std::string::npos;
+}
+
+std::vector<uint64_t> prefix_sums(const std::vector<uint64_t>& v) {
+    std::vector<uint64_t> p(v.size() + 1, 0ull);
+    for (size_t i = 0; i < v.size(); ++i) p[i + 1] = p[i] + v[i];
+    return p;
+}
+
+// Deterministic xorshift64 so the sweep is reproducible (no RNG dependency).
+struct Rng {
+    uint64_t s;
+    uint64_t next() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    }
+    uint64_t operator()(uint64_t lo, uint64_t hi) {
+        return lo + next() % (hi - lo + 1);
+    }
+};
+
+// Recursive worker for brute_force_minimax. A free function (not a self-capturing
+// lambda) keeps the enumeration obviously correct. Enumerates every contiguous
+// partition of the layers into n_gpus non-empty ranges, tracking the smallest
+// achievable maximum per-device utilization.
+void brute_force_rec(int dev, int pos, int n_layers, int n_gpus,
+                     const std::vector<uint64_t>& pre, const UArr& usable,
+                     const UArr& fixed, double cur_max, double& best_util,
+                     bool& found) {
+    if (dev == n_gpus) {
+        if (pos == n_layers && (!found || cur_max < best_util)) {
+            best_util = cur_max;
+            found = true;
+        }
+        return;
+    }
+    // Leave at least one layer for each remaining device.
+    const int max_end = n_layers - (n_gpus - 1 - dev);
+    for (int end = pos + 1; end <= max_end; ++end) {
+        const uint64_t sum = pre[static_cast<size_t>(end)] - pre[static_cast<size_t>(pos)];
+        const uint64_t total = fixed[static_cast<size_t>(dev)] + sum;
+        if (total > usable[static_cast<size_t>(dev)]) continue;  // device cannot hold this range
+        const double util =
+            static_cast<double>(total) / static_cast<double>(usable[static_cast<size_t>(dev)]);
+        const double next_max = cur_max > util ? cur_max : util;
+        brute_force_rec(dev + 1, end, n_layers, n_gpus, pre, usable, fixed,
+                        next_max, best_util, found);
+    }
+}
+
+// Independent oracle: enumerate every contiguous partition of `layers` into
+// `n_gpus` non-empty ranges and return the minimum achievable maximum
+// per-device utilization ((fixed + layer_sum) / usable). Returns false when no
+// partition fits, mirroring the solver's refusal. Callers pass inputs whose
+// per-device pre-check already holds (usable > 0, fixed < usable), so this
+// exercises the same feasibility decision as the solver's DP.
+bool brute_force_minimax(int n_layers, const std::vector<uint64_t>& layers,
+                         const UArr& usable, const UArr& fixed, int n_gpus,
+                         double& best_util) {
+    const std::vector<uint64_t> pre = prefix_sums(layers);
+    best_util = -1.0;
+    bool found = false;
+    brute_force_rec(0, 0, n_layers, n_gpus, pre, usable, fixed, 0.0, best_util, found);
+    return found;
+}
+
+// Verify a successful result is a valid contiguous cover that fits every device,
+// and that the reported layer_bytes / utilization / max_utilization are exactly
+// what the boundaries imply. This is the "boundaries restored correctly" check.
+void check_partition_consistency(int n_layers, const std::vector<uint64_t>& layers,
+                                 const UArr& usable, const UArr& fixed,
+                                 const GlimmerMultiGpuPartition& out, double tol) {
+    const std::vector<uint64_t> pre = prefix_sums(layers);
+    const int G = out.n_gpus;
+    CHECK(G >= 1 && G <= kGlimmerMaxMultiGpu, "n_gpus within 1..4");
+    CHECK(out.boundaries[0] == 0, "boundaries[0] == 0");
+    CHECK(out.boundaries[static_cast<size_t>(G)] == n_layers, "boundaries[n_gpus] == n_layers");
+    uint64_t covered = 0;
+    double max_util = 0.0;
+    for (int d = 0; d < G; ++d) {
+        const int lo = out.boundaries[static_cast<size_t>(d)];
+        const int hi = out.boundaries[static_cast<size_t>(d) + 1];
+        CHECK(hi > lo, "each device range is non-empty");
+        CHECK(lo >= 0 && hi <= n_layers, "range within [0, n_layers]");
+        const uint64_t bytes = pre[static_cast<size_t>(hi)] - pre[static_cast<size_t>(lo)];
+        CHECK(out.layer_bytes[static_cast<size_t>(d)] == bytes, "layer_bytes[d] matches boundaries");
+        covered += bytes;
+        const uint64_t total = fixed[static_cast<size_t>(d)] + bytes;
+        CHECK(total <= usable[static_cast<size_t>(d)], "device fits within usable VRAM");
+        const double util =
+            static_cast<double>(total) / static_cast<double>(usable[static_cast<size_t>(d)]);
+        CHECK(std::fabs(out.utilization[static_cast<size_t>(d)] - util) <= tol, "utilization[d] correct");
+        if (util > max_util) max_util = util;
+    }
+    CHECK(covered == pre[static_cast<size_t>(n_layers)], "layers covered exactly once");
+    CHECK(std::fabs(out.max_utilization - max_util) <= tol, "max_utilization == max device util");
+}
+
+void test_validation_n_layers() {
+    const UArr usable = mk_u(1000, 1000, 1000, 1000);
+    const UArr fixed = mk_u(0, 0, 0, 0);
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> empty;
+    const std::vector<uint64_t> two = {100, 200};
+    const std::vector<uint64_t> three = {100, 200, 300};
+
+    CHECK(!plan_glimmer_multi_gpu_partition(0, empty, usable, fixed, 1, out, err),
+          "n_layers=0 must be refused");
+    CHECK(has_substring(err, "invalid layer byte vector"), "n_layers=0 error message");
+    CHECK(!plan_glimmer_multi_gpu_partition(-3, empty, usable, fixed, 1, out, err),
+          "negative n_layers must be refused");
+    CHECK(!plan_glimmer_multi_gpu_partition(3, two, usable, fixed, 1, out, err),
+          "size mismatch (3 layers, 2 values) must be refused");
+    CHECK(has_substring(err, "invalid layer byte vector"), "size mismatch error message");
+    CHECK(!plan_glimmer_multi_gpu_partition(2, three, usable, fixed, 1, out, err),
+          "size mismatch (2 layers, 3 values) must be refused");
+    std::printf("[PASS] test_validation_n_layers\n");
+}
+
+void test_validation_n_gpus() {
+    const UArr usable = mk_u(10000, 10000, 10000, 10000);
+    const UArr fixed = mk_u(0, 0, 0, 0);
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> four = {100, 100, 100, 100};
+    const std::vector<uint64_t> two = {100, 100};
+
+    CHECK(!plan_glimmer_multi_gpu_partition(4, four, usable, fixed, 0, out, err),
+          "n_gpus=0 must be refused");
+    CHECK(has_substring(err, "requested GPU count"), "n_gpus=0 error message");
+    CHECK(!plan_glimmer_multi_gpu_partition(4, four, usable, fixed, -1, out, err),
+          "negative n_gpus must be refused");
+    CHECK(!plan_glimmer_multi_gpu_partition(4, four, usable, fixed, 5, out, err),
+          "n_gpus=5 (>4) must be refused");
+    CHECK(!plan_glimmer_multi_gpu_partition(2, two, usable, fixed, 3, out, err),
+          "n_gpus > n_layers must be refused");
+    CHECK(has_substring(err, "requested GPU count"), "n_gpus>n_layers error message");
+    std::printf("[PASS] test_validation_n_gpus\n");
+}
+
+void test_refusal_no_vram() {
+    const UArr fixed = mk_u(0, 0, 0, 0);
+    GlimmerMultiGpuPartition out;
+    std::string err;
+
+    // Each layer is bigger than any card's usable VRAM -> no partition fits.
+    {
+        const std::vector<uint64_t> layers = {1000, 1000};
+        const UArr usable = mk_u(500, 500, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 2, out, err),
+              "insufficient VRAM across two cards must be refused");
+        CHECK(has_substring(err, "no contiguous layer partition fits"), "insufficient VRAM error");
+    }
+    // Single card, total layers exceed usable.
+    {
+        const std::vector<uint64_t> layers = {1000, 1000};
+        const UArr usable = mk_u(1500, 0, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 1, out, err),
+              "total layers > single-card usable must be refused");
+        CHECK(has_substring(err, "no contiguous layer partition fits"), "single-card overflow error");
+    }
+    std::printf("[PASS] test_refusal_no_vram\n");
+}
+
+void test_refusal_fixed_ge_usable() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> layers = {100, 100};
+
+    // fixed == usable
+    {
+        const UArr usable = mk_u(1000, 0, 0, 0);
+        const UArr fixed = mk_u(1000, 0, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 1, out, err),
+              "fixed == usable must be refused");
+        CHECK(has_substring(err, "no usable VRAM"), "fixed==usable error");
+    }
+    // fixed > usable
+    {
+        const UArr usable = mk_u(1000, 0, 0, 0);
+        const UArr fixed = mk_u(1500, 0, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 1, out, err),
+              "fixed > usable must be refused");
+        CHECK(has_substring(err, "no usable VRAM"), "fixed>usable error");
+    }
+    // usable == 0
+    {
+        const UArr usable = mk_u(0, 0, 0, 0);
+        const UArr fixed = mk_u(0, 0, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 1, out, err),
+              "usable == 0 must be refused");
+        CHECK(has_substring(err, "no usable VRAM"), "usable==0 error");
+    }
+    std::printf("[PASS] test_refusal_fixed_ge_usable\n");
+}
+
+void test_overflow_guard() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    const std::vector<uint64_t> layers = {kMax, 1};  // prefix sum overflows uint64
+    const UArr usable = mk_u(kMax, kMax, kMax, kMax);
+    const UArr fixed = mk_u(0, 0, 0, 0);
+    CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 1, out, err),
+          "layer byte total overflow must be refused");
+    CHECK(has_substring(err, "layer byte total overflow"), "overflow error message");
+    std::printf("[PASS] test_overflow_guard\n");
+}
+
+void test_single_gpu() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> layers = {100, 200, 300};
+
+    // All layers on one card, no fixed cost: util = 600/1000 = 0.6.
+    {
+        const UArr usable = mk_u(1000, 0, 0, 0);
+        const UArr fixed = mk_u(0, 0, 0, 0);
+        CHECK(plan_glimmer_multi_gpu_partition(3, layers, usable, fixed, 1, out, err),
+              "single GPU with enough VRAM must succeed");
+        CHECK(out.n_gpus == 1, "single GPU n_gpus==1");
+        CHECK(out.boundaries[0] == 0 && out.boundaries[1] == 3, "boundaries [0,3]");
+        CHECK(out.layer_bytes[0] == 600, "single device holds all 600 bytes");
+        CHECK(std::fabs(out.utilization[0] - 0.6) <= 1e-9, "utilization 600/1000=0.6");
+        CHECK(std::fabs(out.max_utilization - 0.6) <= 1e-9, "max_utilization 0.6");
+        check_partition_consistency(3, layers, usable, fixed, out, 1e-9);
+    }
+    // With fixed overhead: util = (100+600)/1000 = 0.7, assignment unchanged.
+    {
+        const UArr usable = mk_u(1000, 0, 0, 0);
+        const UArr fixed = mk_u(100, 0, 0, 0);
+        CHECK(plan_glimmer_multi_gpu_partition(3, layers, usable, fixed, 1, out, err),
+              "single GPU with fixed overhead must succeed");
+        CHECK(out.layer_bytes[0] == 600, "fixed does not change layer assignment");
+        CHECK(std::fabs(out.utilization[0] - 0.7) <= 1e-9, "utilization (100+600)/1000=0.7");
+        check_partition_consistency(3, layers, usable, fixed, out, 1e-9);
+    }
+    // Single card, insufficient VRAM -> refuse.
+    {
+        const UArr usable = mk_u(500, 0, 0, 0);
+        const UArr fixed = mk_u(0, 0, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(3, layers, usable, fixed, 1, out, err),
+              "single GPU insufficient VRAM must be refused");
+    }
+    std::printf("[PASS] test_single_gpu\n");
+}
+
+void test_uniform_layers_balanced() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> layers(8, 100);  // 8 uniform layers of 100 bytes
+    const UArr usable = mk_u(1000, 1000, 1000, 1000);
+    const UArr fixed = mk_u(0, 0, 0, 0);
+    CHECK(plan_glimmer_multi_gpu_partition(8, layers, usable, fixed, 4, out, err),
+          "uniform 8 layers over 4 GPUs must succeed");
+    // Only a 2-2-2-2 split keeps every card at or below 200 bytes (util 0.2).
+    CHECK(std::fabs(out.max_utilization - 0.2) <= 1e-9, "balanced max util 0.2");
+    for (int d = 0; d < 4; ++d) {
+        CHECK(out.layer_bytes[static_cast<size_t>(d)] == 200, "each device gets 2 layers (200 bytes)");
+        CHECK(out.boundaries[static_cast<size_t>(d)] == 2 * d, "boundaries evenly spaced 0,2,4,6");
+    }
+    CHECK(out.boundaries[4] == 8, "final boundary == n_layers");
+    check_partition_consistency(8, layers, usable, fixed, out, 1e-9);
+
+    double bf = 0.0;
+    CHECK(brute_force_minimax(8, layers, usable, fixed, 4, bf), "brute force feasible (uniform)");
+    CHECK(std::fabs(bf - out.max_utilization) <= 1e-9, "brute force matches solver (uniform)");
+    std::printf("[PASS] test_uniform_layers_balanced\n");
+}
+
+void test_one_huge_layer() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    // One huge layer that only one card can hold; the rest are tiny. A layer is
+    // indivisible, so device 0 must take the 5000-byte layer alone.
+    const std::vector<uint64_t> layers = {5000, 100, 100};
+    const UArr usable = mk_u(6000, 6000, 0, 0);
+    const UArr fixed = mk_u(0, 0, 0, 0);
+    CHECK(plan_glimmer_multi_gpu_partition(3, layers, usable, fixed, 2, out, err),
+          "huge-layer case must succeed");
+    const double expected = 5000.0 / 6000.0;  // dev0=5000/6000, dev1=200/6000
+    CHECK(std::fabs(out.max_utilization - expected) <= 1e-9, "max util == huge/card");
+    CHECK(out.boundaries[0] == 0 && out.boundaries[1] == 1 && out.boundaries[2] == 3,
+          "huge layer isolated on device 0 ([0,1,3])");
+    CHECK(out.layer_bytes[0] == 5000 && out.layer_bytes[1] == 200, "layer byte split 5000/200");
+    check_partition_consistency(3, layers, usable, fixed, out, 1e-9);
+
+    double bf = 0.0;
+    CHECK(brute_force_minimax(3, layers, usable, fixed, 2, bf), "brute force feasible (huge)");
+    CHECK(std::fabs(bf - expected) <= 1e-9, "brute force matches huge-layer optimum");
+
+    // If the huge layer exceeds every card, refuse.
+    {
+        const UArr small = mk_u(4000, 4000, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(3, layers, small, fixed, 2, out, err),
+              "huge layer bigger than every card must be refused");
+        CHECK(has_substring(err, "no contiguous layer partition fits"), "huge-layer refusal error");
+    }
+    std::printf("[PASS] test_one_huge_layer\n");
+}
+
+void test_small_card_tight_and_refusal() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> layers = {100, 100, 100, 100};
+
+    // Tight but feasible: one card has little VRAM yet still holds its single
+    // layer (n_gpus == n_layers forces exactly one layer per card).
+    {
+        const UArr usable = mk_u(1000, 150, 1000, 1000);
+        const UArr fixed = mk_u(0, 0, 0, 0);
+        CHECK(plan_glimmer_multi_gpu_partition(4, layers, usable, fixed, 4, out, err),
+              "tight small card (n_gpus==n_layers) must succeed");
+        CHECK(std::fabs(out.utilization[1] - 100.0 / 150.0) <= 1e-9, "small card utilization 100/150");
+        double bf = 0.0;
+        CHECK(brute_force_minimax(4, layers, usable, fixed, 4, bf), "brute force feasible (tight)");
+        CHECK(std::fabs(bf - out.max_utilization) <= 1e-9, "brute force matches tight case");
+        check_partition_consistency(4, layers, usable, fixed, out, 1e-9);
+    }
+    // Refusal: the small card cannot even hold one layer.
+    {
+        const UArr usable = mk_u(1000, 50, 1000, 1000);
+        const UArr fixed = mk_u(0, 0, 0, 0);
+        CHECK(!plan_glimmer_multi_gpu_partition(4, layers, usable, fixed, 4, out, err),
+              "small card below one layer must be refused");
+        CHECK(has_substring(err, "no contiguous layer partition fits"), "small-card refusal error");
+    }
+    std::printf("[PASS] test_small_card_tight_and_refusal\n");
+}
+
+void test_n_gpus_equals_n_layers() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> layers = {300, 100, 200};
+    const UArr usable = mk_u(1000, 1000, 1000, 0);  // slot 3 unused (n_gpus==3)
+    const UArr fixed = mk_u(0, 0, 0, 0);
+    CHECK(plan_glimmer_multi_gpu_partition(3, layers, usable, fixed, 3, out, err),
+          "n_gpus==n_layers must succeed");
+    // The only possible partition gives each card exactly one layer.
+    CHECK(out.boundaries[0] == 0 && out.boundaries[1] == 1 &&
+          out.boundaries[2] == 2 && out.boundaries[3] == 3, "one layer per device");
+    CHECK(out.layer_bytes[0] == 300 && out.layer_bytes[1] == 100 && out.layer_bytes[2] == 200,
+          "each device holds its own layer");
+    CHECK(std::fabs(out.max_utilization - 0.3) <= 1e-9, "max util == largest layer / usable");
+    check_partition_consistency(3, layers, usable, fixed, out, 1e-9);
+    std::printf("[PASS] test_n_gpus_equals_n_layers\n");
+}
+
+void test_fixed_bytes_tail_overhead() {
+    GlimmerMultiGpuPartition out;
+    std::string err;
+    const std::vector<uint64_t> layers = {100, 100, 100, 100};
+    const UArr usable = mk_u(1000, 1000, 0, 0);
+
+    // Without fixed cost the balanced 2-2 split wins (max util 0.2).
+    {
+        const UArr fixed = mk_u(0, 0, 0, 0);
+        CHECK(plan_glimmer_multi_gpu_partition(4, layers, usable, fixed, 2, out, err),
+              "no-fixed-cost case must succeed");
+        CHECK(std::fabs(out.max_utilization - 0.2) <= 1e-9, "no-fixed max util 0.2");
+        CHECK(out.boundaries[1] == 2, "no-fixed balanced split [0,2,4]");
+    }
+    // With 500 bytes of tail overhead on device 1, the solver shifts layers to
+    // device 0: optimal becomes [0,3,4] with dev1=(500+100)/1000=0.6.
+    {
+        const UArr fixed = mk_u(0, 500, 0, 0);
+        CHECK(plan_glimmer_multi_gpu_partition(4, layers, usable, fixed, 2, out, err),
+              "tail-overhead case must succeed");
+        CHECK(std::fabs(out.max_utilization - 0.6) <= 1e-9, "tail-overhead max util 0.6");
+        CHECK(out.boundaries[1] == 3, "tail overhead shifts split to [0,3,4]");
+        CHECK(std::fabs(out.utilization[1] - 0.6) <= 1e-9, "device1 util reflects fixed overhead");
+        double bf = 0.0;
+        CHECK(brute_force_minimax(4, layers, usable, fixed, 2, bf), "brute force feasible (tail)");
+        CHECK(std::fabs(bf - 0.6) <= 1e-9, "brute force confirms tail-overhead optimum 0.6");
+        check_partition_consistency(4, layers, usable, fixed, out, 1e-9);
+    }
+    std::printf("[PASS] test_fixed_bytes_tail_overhead\n");
+}
+
+// Systematic sweep: many small deterministic cases, comparing the solver's
+// feasibility and minimax value against the brute-force oracle, plus full
+// partition-consistency checks on every successful solve.
+void test_minimax_vs_bruteforce_sweep() {
+    Rng rng{0x243F6A8885A308D3ull};  // fixed seed -> reproducible
+    const double tol = 1e-9;
+    int solved = 0;
+    int refused = 0;
+    for (int iter = 0; iter < 400; ++iter) {
+        const int n_layers = static_cast<int>(rng(1, 7));
+        const int max_gpus = n_layers < kGlimmerMaxMultiGpu ? n_layers : kGlimmerMaxMultiGpu;
+        const int n_gpus = static_cast<int>(rng(1, static_cast<uint64_t>(max_gpus)));
+        std::vector<uint64_t> layers(static_cast<size_t>(n_layers));
+        for (int i = 0; i < n_layers; ++i) layers[static_cast<size_t>(i)] = rng(1, 1000);
+        UArr usable{};
+        UArr fixed{};
+        for (int d = 0; d < n_gpus; ++d) {
+            usable[static_cast<size_t>(d)] = rng(100, 3000);
+            // fixed < usable keeps the per-device pre-check satisfied so the
+            // comparison exercises DP feasibility, not the pre-check refusal.
+            fixed[static_cast<size_t>(d)] = rng(0, usable[static_cast<size_t>(d)] - 1);
+        }
+        GlimmerMultiGpuPartition out;
+        std::string err;
+        const bool ok = plan_glimmer_multi_gpu_partition(n_layers, layers, usable, fixed, n_gpus, out, err);
+        double bf = 0.0;
+        const bool bf_ok = brute_force_minimax(n_layers, layers, usable, fixed, n_gpus, bf);
+        CHECK(ok == bf_ok, "solver feasibility must match brute force");
+        if (ok) {
+            ++solved;
+            CHECK(std::fabs(out.max_utilization - bf) <= tol, "solver min-max matches brute force");
+            check_partition_consistency(n_layers, layers, usable, fixed, out, tol);
+        } else {
+            ++refused;
+            CHECK(!err.empty(), "refusal must set an error message");
+        }
+    }
+    CHECK(solved > 0, "sweep must exercise some feasible cases");
+    CHECK(refused > 0, "sweep must exercise some refused cases");
+    std::printf("[PASS] test_minimax_vs_bruteforce_sweep (%d solved, %d refused)\n", solved, refused);
+}
+
+} // namespace
+
+int main() {
+    test_validation_n_layers();
+    test_validation_n_gpus();
+    test_refusal_no_vram();
+    test_refusal_fixed_ge_usable();
+    test_overflow_guard();
+    test_single_gpu();
+    test_uniform_layers_balanced();
+    test_one_huge_layer();
+    test_small_card_tight_and_refusal();
+    test_n_gpus_equals_n_layers();
+    test_fixed_bytes_tail_overhead();
+    test_minimax_vs_bruteforce_sweep();
+    if (g_fails > 0) {
+        std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
+        return 1;
+    }
+    std::printf("ALL glimmer_multigpu_tests PASSED\n");
+    return 0;
+}

@@ -94,10 +94,11 @@ jobs:
         run: ccache -s | head -8
 
   glimmer:
-    # Compile-only check for strata-glimmer, the engine the release feed does not ship yet, so nothing here publishes an artifact.
+    # Compiles strata-glimmer (the engine the release feed does not ship yet, so nothing here publishes an artifact)
+    # and builds + runs its host-only placement-solver tests.
     # sm_70 (Volta V100) needs STRATA_EXPERIMENTAL_SM60 and a CUDA 12.x toolkit: CUDA 13 dropped sm_60 and sm_70 (cmake/backends/cuda.cmake).
     # The root never sets CMAKE_CUDA_STANDARD and glimmer sets it only in its standalone build, so it is passed here to match the release's C++20.
-    name: Glimmer compile check (CUDA 12 / sm_70)
+    name: Glimmer compile + host tests (CUDA 12 / sm_70)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
@@ -119,12 +120,14 @@ jobs:
         run: |
           nvcc --version | tail -2
           cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_GLIMMER=ON \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_GLIMMER=ON -DSTRATA_BUILD_TESTS=ON \
             -DCMAKE_CUDA_ARCHITECTURES=70 -DSTRATA_EXPERIMENTAL_SM60=ON \
             -DCMAKE_CUDA_STANDARD=20 -DCMAKE_CUDA_STANDARD_REQUIRED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
-      - name: Build strata-glimmer
-        run: cmake --build build --target strata-glimmer -j "$(nproc)"
+      - name: Build strata-glimmer and host tests
+        run: cmake --build build --target strata-glimmer glimmer_multigpu_tests -j "$(nproc)"
+      - name: Run glimmer host tests
+        run: ./build/glimmer_multigpu_tests
       - name: Cache statistics
         run: ccache -s | head -8
 

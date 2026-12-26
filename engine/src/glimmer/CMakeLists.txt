@@ -512,6 +512,20 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
 endif()
 
+if(STRATA_BUILD_TESTS)
+  # Host-only unit tests for the contiguous multi-GPU placement solver
+  # (glimmer_multigpu.hpp). No CUDA sources or libraries: plain C++ over the header.
+  add_executable(glimmer_multigpu_tests
+    tests/glimmer_multigpu_tests.cpp
+  )
+  target_include_directories(glimmer_multigpu_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_multigpu_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_multigpu_tests COMMAND glimmer_multigpu_tests)
+endif()
+
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
