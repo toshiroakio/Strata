@@ -96,8 +96,10 @@ jobs:
   glimmer:
     # Compiles strata-glimmer (the engine the release feed does not ship yet, so nothing here publishes an artifact)
     # and builds + runs its host-only placement-solver tests.
-    # sm_70 (Volta V100) needs STRATA_EXPERIMENTAL_SM60 and a CUDA 12.x toolkit: CUDA 13 dropped sm_60 and sm_70 (cmake/backends/cuda.cmake).
-    # The root never sets CMAKE_CUDA_STANDARD and glimmer sets it only in its standalone build, so it is passed here to match the release's C++20.
+    # Standalone build of engine/src/glimmer — the same path tools/packaging/glimmer/build.py uses for the release
+    # packages.  The standalone CMakeLists enables CUDA itself and sets C++20; the root-only below-sm_75 gate
+    # (cmake/backends/cuda.cmake) does not apply here, so sm_70 needs no STRATA_EXPERIMENTAL_SM60 — the release's
+    # cuda12 package ships sm_70 without it.  A CUDA 12.x toolkit is required: CUDA 13 dropped sm_60 and sm_70.
     name: Glimmer compile + host tests (CUDA 12 / sm_70)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -116,12 +118,12 @@ jobs:
           path: .ccache
           key: ccache-glimmer-cuda12-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/glimmer/**', 'engine/include/**', 'engine/cmake/**') }}
           restore-keys: ccache-glimmer-cuda12-
-      - name: Configure (root, strata-glimmer)
+      - name: Configure (standalone, strata-glimmer)
         run: |
           nvcc --version | tail -2
-          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_GLIMMER=ON -DSTRATA_BUILD_TESTS=ON \
-            -DCMAKE_CUDA_ARCHITECTURES=70 -DSTRATA_EXPERIMENTAL_SM60=ON \
+          cmake -S engine/src/glimmer -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=70 \
             -DCMAKE_CUDA_STANDARD=20 -DCMAKE_CUDA_STANDARD_REQUIRED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata-glimmer and host tests
