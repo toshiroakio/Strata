@@ -69,6 +69,42 @@ jobs:
         with: { name: "engine-package-${{ inputs.shape || 'q4_lite' }}-cuda12", path: 'out/*/', retention-days: 30 }
       - uses: actions/upload-artifact@v4
         with: { name: "engine-symbols-${{ inputs.shape || 'q4_lite' }}", path: 'symbols/', retention-days: 30, if-no-files-found: ignore }
+  glimmer:
+    name: engine glimmer cuda12
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Tools and disk
+        run: |
+          apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache python3-venv python3-pip
+          rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-fork-cuda12-glimmer-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/glimmer/**', 'engine/cmake/**') }}
+          restore-keys: ccache-fork-cuda12-glimmer-
+      - name: Python venv
+        run: python3 -m venv .venv && .venv/bin/pip install -r terminal/requirements.txt -r terminal/requirements-build.txt
+      - name: Build + package (strata-glimmer, shape glimmer)
+        env:
+          CUDA_HOME: /usr/local/cuda
+        run: |
+          export PATH="$PWD/.venv/bin:$PATH"
+          export PYTHON="$PWD/.venv/bin/python3"
+          "$PYTHON" tools/packaging/glimmer/build.py \
+              --backend cuda --variant cuda12 --platform linux-x86_64 \
+              --out "$PWD/out-glimmer"
+      - name: Verify packages
+        run: for d in out-glimmer/*/; do .venv/bin/python tools/packaging/package_engine.py --verify "$d"; done
+      - uses: actions/upload-artifact@v4
+        with: { name: engine-package-glimmer-cuda12, path: 'out-glimmer/*/', retention-days: 30 }
   terminal:
     name: terminal linux-x86_64
     runs-on: ubuntu-24.04
@@ -93,7 +129,7 @@ jobs:
   # clients read .../releases/latest/download, which serves only the newest full release's assets.
   release:
     name: signed feed release
-    needs: [engine, terminal]
+    needs: [engine, glimmer, terminal]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -116,6 +152,10 @@ jobs:
           path: pkg/
       - uses: actions/download-artifact@v4
         with:
+          name: engine-package-glimmer-cuda12
+          path: pkg-glimmer/
+      - uses: actions/download-artifact@v4
+        with:
           name: terminal-linux-x86_64
           path: artifacts/
       - name: Restore the execute bits the artifact extraction drops
@@ -129,9 +169,12 @@ jobs:
           # before any pack step, on the class elf_check enforces: the manifest's entrypoint and every top-level
           # ELF / Mach-O file that is not a library. Libraries keep 0644 (elf_check does not require their bit).
           # The terminal bundle needs no such pass: it travels as one tar.gz whose modes tar -xzf restores.
-          ENG_JSON=$(find pkg -name engine-component.json -print -quit)
-          if [ -z "$ENG_JSON" ]; then echo "::error::no engine-component.json found under pkg/"; exit 1; fi
-          python3 - "$(dirname "$ENG_JSON")" <<'PY'
+          mapfile -t ENGINE_JSONS < <(find pkg pkg-glimmer -type f -name engine-component.json -print | sort)
+          if [ "${#ENGINE_JSONS[@]}" -eq 0 ]; then echo "::error::no engine-component.json found under pkg/ or pkg-glimmer/"; exit 1; fi
+          for ENG_JSON in "${ENGINE_JSONS[@]}"; do
+            ENGINE_DIR=$(dirname "$ENG_JSON")
+            echo "restoring execute bits in: $ENGINE_DIR"
+            python3 - "$ENGINE_DIR" <<'PY'
           import json, os, stat, sys
           sys.path.insert(0, os.path.join(os.getcwd(), "tools", "packaging"))
           import elf_check
@@ -150,6 +193,7 @@ jobs:
                   fixed.append(name)
           print("restored the execute bit on:", ", ".join(fixed) if fixed else "(nothing: every program was already executable)")
           PY
+          done
       - name: Write the signing key from the secret and rebuild the public half
         env:
           STRATA_FEED_KEY: ${{ secrets.STRATA_FEED_KEY }}
@@ -211,10 +255,10 @@ jobs:
         run: |
           set -euo pipefail
           df -h /
-          ENG_JSON=$(find pkg -name engine-component.json -print -quit)
-          if [ -z "$ENG_JSON" ]; then echo "::error::no engine-component.json found under pkg/"; exit 1; fi
-          ENGINE_DIR=$(dirname "$ENG_JSON")
-          echo "engine package folder: $ENGINE_DIR"
+          mapfile -t ENGINE_JSONS < <(find pkg pkg-glimmer -type f -name engine-component.json -print | sort)
+          if [ "${#ENGINE_JSONS[@]}" -ne 2 ]; then
+            echo "::error::expected exactly two engine-component.json files (q4_lite + glimmer), found ${#ENGINE_JSONS[@]}"; exit 1
+          fi
           TERM_TGZ=$(find artifacts -name 'strata-terminal-*-linux-x86_64.tar.gz' -print -quit)
           if [ -z "$TERM_TGZ" ]; then echo "::error::no strata-terminal-*-linux-x86_64.tar.gz found under artifacts/"; exit 1; fi
           mkdir -p CONTROL RELEASE/control RELEASE/shapes
@@ -226,16 +270,21 @@ jobs:
           if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
             echo "::error::the terminal VERSION '$VER' does not match the feed version pattern"; exit 1
           fi
-          python3 - "$ENGINE_DIR" "$VER" <<'PY'
+          python3 - "$VER" "${ENGINE_JSONS[@]}" <<'PY'
           import json, sys
-          eng_dir, ver = sys.argv[1], sys.argv[2]
-          m = json.load(open(eng_dir + "/engine-component.json"))
-          if m.get("version") != ver:
-              sys.exit("::error::engine manifest version %r != terminal VERSION %r" % (m.get("version"), ver))
-          print("version cross-check OK:", ver)
+          ver = sys.argv[1]
+          for manifest_path in sys.argv[2:]:
+              m = json.load(open(manifest_path))
+              if m.get("version") != ver:
+                  sys.exit("::error::%s version %r != terminal VERSION %r" % (manifest_path, m.get("version"), ver))
+              print("version cross-check OK:", manifest_path, ver)
           PY
-          python3 tools/packaging/feed_tool.py sign-package "$ENGINE_DIR" --key "$RUNNER_TEMP/feed-key.json"
-          python3 tools/packaging/feed_tool.py pack-engine "$ENGINE_DIR" --out RELEASE/shapes --url-prefix=
+          for ENG_JSON in "${ENGINE_JSONS[@]}"; do
+            ENGINE_DIR=$(dirname "$ENG_JSON")
+            echo "signing and packing engine package: $ENGINE_DIR"
+            python3 tools/packaging/feed_tool.py sign-package "$ENGINE_DIR" --key "$RUNNER_TEMP/feed-key.json"
+            python3 tools/packaging/feed_tool.py pack-engine "$ENGINE_DIR" --out RELEASE/shapes --url-prefix=
+          done
           python3 tools/packaging/feed_tool.py pack-control "$INNER" --version "$VER" --platform linux-x86_64 --out RELEASE/control --url-prefix=
           python3 tools/packaging/feed_tool.py build-feed --out RELEASE --sequence "${{ steps.seq.outputs.seq }}" --key "$RUNNER_TEMP/feed-key.json" --control RELEASE/control --shapes RELEASE/shapes --no-dsv41-carry
       - name: Verify the feed offline (no network)
@@ -279,7 +328,7 @@ jobs:
               "tag_name": tag,
               "target_commitish": commit,
               "name": "Strata %s signed feed (sequence %s)" % (ver, seq),
-              "body": "Signed update feed for the Strata fork: control %s + the q4_lite shape engine. Every archive this feed names is an asset of this release. Built by .github/workflows/fork-engine-build.yml (run %s)." % (ver, os.environ.get("GITHUB_RUN_ID", "?")),
+              "body": "Signed update feed for the Strata fork: control %s + the q4_lite and glimmer shape engines. Every archive this feed names is an asset of this release. Built by .github/workflows/fork-engine-build.yml (run %s)." % (ver, os.environ.get("GITHUB_RUN_ID", "?")),
               "draft": True,
               "prerelease": False,
           }
