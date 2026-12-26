@@ -653,7 +653,7 @@ static int bench_launch() {
 }
 
 #ifndef NCSY_VERSION
-#define NCSY_VERSION "0.1.94.1"
+#define NCSY_VERSION "0.1.96.1"
 #endif
 
 // --info FILE [--kv]: what the pack is (section sizes, experts); --kv adds the manifest JSON (Section 0)

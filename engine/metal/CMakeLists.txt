@@ -126,7 +126,8 @@ set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/dispatch.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/model.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/experts.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/engram.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/forward.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/dump.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/mtp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/prefill_snap.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/mtp.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/dfly.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/prefill_snap.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/serve.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vision.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_tower.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_pos.cpp
@@ -146,6 +147,11 @@ target_link_libraries(strata_hy4_flash_metal_host PUBLIC mtl_rt_core)   # not mt
 add_executable(strata_hy4_flash_metal ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/main.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/gguf_geometry_own.cpp)
 target_link_libraries(strata_hy4_flash_metal PRIVATE strata_hy4_flash_metal_host)
+
+# Standalone `strata-hy4` binary output (baseline arm64, -mmacosx-version-min=15.0, M1-M5 compatible).
+add_executable(strata-hy4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/main.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_link_libraries(strata-hy4 PRIVATE strata_hy4_flash_metal_host)
 
 # hy4_own_quant_test: own_quant.* against the golden vectors of FORMAT-SPEC.md; a plain host program (no device, no model).
 add_executable(hy4_own_quant_test tests/hy4_own_quant_test.cpp src/hy4flash_gguf/own_quant.cpp)
@@ -245,7 +251,7 @@ add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)
 # `strata --version`: the release script passes the engine version (tools/packaging/mac/build_engine.sh: -DSTRATA_METAL_VERSION=<version>-metal), as the
 # other backends take theirs from the build; a plain cmake build keeps the default below.
-set(STRATA_METAL_VERSION "0.1.94.1-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
+set(STRATA_METAL_VERSION "0.1.96.1-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
 set(STRATA_WINDOW_MAX_T "8" CACHE STRING "rows of a Metal verify / batch window: 8, 16, 32, or 64")
 target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="${STRATA_METAL_VERSION}")
 if(STRATA_WINDOW_MAX_T STREQUAL "16" OR STRATA_WINDOW_MAX_T STREQUAL "32" OR STRATA_WINDOW_MAX_T STREQUAL "64")
