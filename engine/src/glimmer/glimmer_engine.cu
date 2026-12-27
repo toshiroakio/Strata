@@ -17,6 +17,7 @@
 #include "glimmer_cond_loop.cuh"
 #include "glimmer_cpu_ffn.hpp"
 #include "glimmer_cpu_selector.hpp"
+#include "glimmer_dflash_batch_state.hpp"
 #include "glimmer_dp4a_pp.cuh"
 #include "glimmer_dp4a_t16.cuh"
 #include "glimmer_engine.hpp"
@@ -1607,6 +1608,15 @@ struct GlimmerEngine::Impl {
     int draft_sw_win = 0;
     int draft_kv_alloc_cap = 0;
     int draft_kv_ring_cap = 0;
+    // Batched DFlash-2 (opt-in GLIMMER_EXPERIMENTAL_BATCH_DFLASH, default OFF):
+    // per-slot draft rings + slot state table + verify-round host buffers.
+    DFlashBatchRingLayout dflash_ring_layout;
+    DFlashBatchSlotTable dflash_slots;
+    __half* dflash_ring = nullptr;             // [slot][layer][K ring][V ring] on the draft device
+    PinnedBuf<int32_t> h_dflash_offered;       // [B_run*16] offered tokens per verify row
+    PinnedBuf<int32_t> h_dflash_argmax;        // [B_run*16] target argmax per verify row
+    PinnedBuf<int32_t> h_dflash_sids;          // [B_run*16] slot id per verify row
+    PinnedBuf<int32_t> h_dflash_spos;          // [B_run*16] position per verify row
     int max_k = 0;
     int max_logit_rows = kMaxDraft;
 
@@ -3022,6 +3032,11 @@ struct GlimmerEngine::Impl {
         const int tail_dev = tail_device();
         const int solo_logit_cap = (plan.usable_vram_bytes[tail_dev] >= 10ull * kGiB) ? kMaxSoloVerify : kMaxDraft;
         max_logit_rows = std::max(solo_logit_cap, paged_batch_active ? batch_bucket(parallel_slots) : 0);
+        if (flags.batch_dflash && model.df_cfg.enabled && paged_batch_active) {
+            // Batched DFlash-2 verify runs B_run*16 rows through the LM head in
+            // one pass; cap the bump so the logits buffer stays bounded.
+            max_logit_rows = std::max(max_logit_rows, std::min(parallel_slots * 16, 256));
+        }
         for (int d = 0; d < model.num_gpus; ++d) {
             auto& w = ws[d];
             w.dev = d;
@@ -3328,6 +3343,41 @@ struct GlimmerEngine::Impl {
                     w.df_cache_k[static_cast<size_t>(l)] = w.alloc<__half>(elems);
                     w.df_cache_v[static_cast<size_t>(l)] = w.alloc<__half>(elems);
                 }
+                // Batched DFlash-2 (opt-in GLIMMER_EXPERIMENTAL_BATCH_DFLASH,
+                // default OFF): one contiguous [slot][layer][K ring][V ring]
+                // slab for per-slot draft rings. Allocation or dimension failure
+                // disables the feature for this run (fail-closed; the plain
+                // 1-token batch path is untouched).
+                if (flags.batch_dflash && paged_batch_active &&
+                    draft_kv_ring_cap > 0 && draft_sw_win > 0) {
+                    std::string derr;
+                    const bool layout_ok = dflash_ring_layout.init(
+                        static_cast<uint64_t>(parallel_slots),
+                        static_cast<uint64_t>(dc.n_layers),
+                        static_cast<uint64_t>(draft_kv_ring_cap),
+                        static_cast<uint64_t>(dc.n_kv),
+                        static_cast<uint64_t>(dc.head_dim), derr);
+                    const bool table_ok = layout_ok &&
+                        dflash_slots.init(parallel_slots, draft_kv_ring_cap, draft_sw_win, derr);
+                    if (!table_ok) {
+                        std::fprintf(stderr,
+                                     "[glimmer] batch DFlash disabled: %s\n", derr.c_str());
+                        flags.batch_dflash = false;
+                    } else {
+                        try {
+                            dflash_ring = w.alloc<__half>(
+                                static_cast<size_t>(dflash_ring_layout.total_elements));
+                        } catch (const CudaError&) {
+                            dflash_ring = nullptr;
+                            std::fprintf(stderr,
+                                         "[glimmer] batch DFlash disabled: per-slot ring "
+                                         "allocation failed (%llu MiB)\n",
+                                         static_cast<unsigned long long>(
+                                             dflash_ring_layout.total_bytes >> 20));
+                            flags.batch_dflash = false;
+                        }
+                    }
+                }
             }
 
             // Allocate KV caches: either Paged Multi-Request pools (parallel_slots > 1) or Solo pools (C1).
@@ -3518,7 +3568,13 @@ struct GlimmerEngine::Impl {
                         dw.d_slot_pos = dw.alloc<int32_t>(64);
                         dw.d_prefill_slot_ids = dw.alloc<int32_t>(static_cast<size_t>(kMaxChunk));
                         dw.d_prefill_slot_pos = dw.alloc<int32_t>(static_cast<size_t>(kMaxChunk));
-                        dw.d_batch_argmax = dw.alloc<int32_t>(64);
+                        // Batched DFlash-2 verify writes one argmax per row
+                        // (B_run*16 rows); keep the plain [64] decode buffer
+                        // otherwise.
+                        const int dflash_argmax_rows =
+                            (flags.batch_dflash && model.df_cfg.enabled)
+                                ? std::max(64, parallel_slots * 16) : 64;
+                        dw.d_batch_argmax = dw.alloc<int32_t>(static_cast<size_t>(dflash_argmax_rows));
                         dw.paged_global_k.assign(static_cast<size_t>(n_global_layers), nullptr);
                         dw.paged_global_v.assign(static_cast<size_t>(n_global_layers), nullptr);
                         for (int g = 0; g < n_global_layers; ++g) {
@@ -8124,12 +8180,17 @@ struct GlimmerEngine::Impl {
 
     // ---- DFlash-2 Tap Ingest & Proposal (with Fused Conv+Norm+Q8_1, Epilogue TopK16, & Host Selector) ----
 
-    void ingest_draft_taps_body(int T) {
+    // Batched DFlash-2 (opt-in): rings_k/rings_v select a slot's draft ring
+    // slice; nullptr keeps the historical single-ring solo behavior. taps_src
+    // overrides the tap row base (batch verify taps are slot-strided).
+    void ingest_draft_taps_body(int T, const float* taps_src = nullptr,
+                                const std::vector<__half>* rings_k = nullptr,
+                                const std::vector<__half>* rings_v = nullptr) {
         const auto& dc = model.df_cfg;
         auto& w = ws[model.draft_device];
         const int dcap = draft_kv_ring_cap;
 
-        project(w, model.df_fc, w.taps, w.df_ctx, T, false);
+        project(w, model.df_fc, taps_src ? taps_src : w.taps, w.df_ctx, T, false);
         kernels::launch_rmsnorm(
             w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T, dc.n_embd, dc.rms_eps, w.stream);
 
@@ -8140,7 +8201,9 @@ struct GlimmerEngine::Impl {
             kernels::k_qk_norm_rope_kv<<<dim3(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>(T)),
                                          static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
                 nullptr, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
-                w.df_cache_k[l], w.df_cache_v[l], w.d_pos, max_ctx,
+                rings_k ? (*rings_k)[static_cast<size_t>(l)] : w.df_cache_k[static_cast<size_t>(l)],
+                rings_v ? (*rings_v)[static_cast<size_t>(l)] : w.df_cache_v[static_cast<size_t>(l)],
+                w.d_pos, max_ctx,
                 dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, true, dcap, false);
         }
     }
@@ -8242,7 +8305,11 @@ struct GlimmerEngine::Impl {
         forward_target_body(kMaxDraft, LogitMode::AllGreedyArgmax, /*capture_taps=*/true);
     }
 
-    void draft_propose_body_gpu(DeviceWorkspace& w, bool gpu_anchor_emb, bool gpu_sel_in_graph) {
+    // Batched DFlash-2 (opt-in): rings_k/rings_v select a slot's draft ring
+    // slice; nullptr keeps the historical single-ring solo behavior.
+    void draft_propose_body_gpu(DeviceWorkspace& w, bool gpu_anchor_emb, bool gpu_sel_in_graph,
+                                const std::vector<__half>* rings_k = nullptr,
+                                const std::vector<__half>* rings_v = nullptr) {
         const auto& dc = model.df_cfg;
         const auto& cfg = model.cfg;
         const int M = dc.block_size; // 16
@@ -8262,6 +8329,8 @@ struct GlimmerEngine::Impl {
 
         for (int l = 0; l < dc.n_layers; ++l) {
             const auto& dl = model.df_layers[l];
+            __half* ring_k = rings_k ? (*rings_k)[static_cast<size_t>(l)] : w.df_cache_k[static_cast<size_t>(l)];
+            __half* ring_v = rings_v ? (*rings_v)[static_cast<size_t>(l)] : w.df_cache_v[static_cast<size_t>(l)];
             // Pre-attention conv_proj + fused conv(side=0) + Q8_1 quantization
             project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, M, false);
             const bool qkv_quant = !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
@@ -8324,7 +8393,7 @@ struct GlimmerEngine::Impl {
             kernels::k_qk_norm_rope_kv<<<dim3(static_cast<unsigned>(dc.n_head + dc.n_kv), static_cast<unsigned>(M)),
                                          static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
                 w.q, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
-                w.df_cache_k[l], w.df_cache_v[l], w.d_pos, max_ctx,
+                ring_k, ring_v, w.d_pos, max_ctx,
                 dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, true, dcap, false);
 
             if (use_kv_split && w.kv_part_o != nullptr &&
@@ -8332,7 +8401,7 @@ struct GlimmerEngine::Impl {
                 const int df_tc_splits = (w.sm_count >= 120) ? 16 : 8;
                 if (fatc::available(w.sm_major, w.sm_minor) &&
                     fatc::launch_dflash_gqa4_splitk_tc(
-                        w.q, w.df_cache_k[l], w.df_cache_v[l],
+                        w.q, ring_k, ring_v,
                         w.kv_part_o, w.kv_part_m, w.kv_part_l,
                         w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim,
                         dsw, dcap, attn_scale, df_tc_splits, w.sm_major, w.stream, 0, w.df_d_min_pos)) {
@@ -8344,12 +8413,12 @@ struct GlimmerEngine::Impl {
                     const dim3 df_g1(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>((M + 1) / 2), kDfSplits);
                     if (use_fast_exp2) {
                         kernels::k_gqa4_attention_fp16_split_s1<true><<<df_g1, 256, 0, w.stream>>>(
-                            w.q, w.df_cache_k[l], w.df_cache_v[l],
+                            w.q, ring_k, ring_v,
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, kDfSplits, 0, w.df_d_min_pos);
                     } else {
                         kernels::k_gqa4_attention_fp16_split_s1<false><<<df_g1, 256, 0, w.stream>>>(
-                            w.q, w.df_cache_k[l], w.df_cache_v[l],
+                            w.q, ring_k, ring_v,
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, kDfSplits, 0, w.df_d_min_pos);
                     }
@@ -8359,7 +8428,7 @@ struct GlimmerEngine::Impl {
                 }
             } else {
                 kernels::k_gqa_attention_fp16_w<<<dim3(static_cast<unsigned>(dc.n_head), static_cast<unsigned>(M)), 256, 0, w.stream>>>(
-                    w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
+                    w.q, ring_k, ring_v, w.attn_out,
                     w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, false, attn_scale, w.df_d_min_pos);
             }
 
@@ -8625,6 +8694,282 @@ struct GlimmerEngine::Impl {
                                            cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + M);
+    }
+
+    // ---- Batched DFlash-2 Speculative Decode (opt-in GLIMMER_EXPERIMENTAL_BATCH_DFLASH) ----
+    //
+    // One round = per-slot draft proposals on the draft device (sequential
+    // M=16 chains against per-slot rings) + ONE B_run*W-row verify forward
+    // through the paged 4-GPU pipeline with tap capture + host accept/reject.
+    // The paged attention kernel masks causality per row position and the KV
+    // write is a separate kernel launch ahead of attention, so the W verify
+    // rows of a slot see exactly the draft-prefix KV of rows below them.
+    // Committed tokens advance st.pos by commit_n; rejected rows' KV is
+    // speculative garbage that the next round overwrites before any read
+    // (position-causal attention never reads past its own row position).
+    // Returns false (plain 1-token step proceeds) whenever the gate is closed.
+
+    void dflash_slot_reset(int slot) noexcept {
+        // Batched DFlash hygiene: drop any per-slot draft state. No-op (and
+        // cheap) when the table was never initialized (flag off).
+        std::string serr;
+        dflash_slots.cancel_slot(slot, serr);
+    }
+
+    void dflash_ring_vecs(int slot, std::vector<__half>& ks, std::vector<__half>& vs) const {
+        const int n_layers = model.df_cfg.n_layers;
+        ks.assign(static_cast<size_t>(n_layers), nullptr);
+        vs.assign(static_cast<size_t>(n_layers), nullptr);
+        for (int l = 0; l < n_layers; ++l) {
+            uint64_t off = 0;
+            if (!dflash_ring_layout.element_offset(static_cast<uint64_t>(slot),
+                                                   static_cast<uint64_t>(l), 0, false, off)) continue;
+            ks[static_cast<size_t>(l)] = dflash_ring + off;
+            if (!dflash_ring_layout.element_offset(static_cast<uint64_t>(slot),
+                                                   static_cast<uint64_t>(l), 0, true, off)) continue;
+            vs[static_cast<size_t>(l)] = dflash_ring + off;
+        }
+    }
+
+    // Ingest prefill tap rows [taps_row0, taps_row0+rows) of dw.taps into the
+    // slot's draft ring starting at absolute position pos0. Called right after
+    // the prefill chunk's forward (tap copies are queued on the draft stream,
+    // so stream order guarantees the taps are present).
+    bool ingest_dflash_prefill_rows(int slot, int pos0, int rows, int taps_row0) {
+        if (rows <= 0) return true;
+        auto* stt = dflash_slots.get(slot);
+        if (stt == nullptr) return false;
+        auto& dw = ws[model.draft_device];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        std::string serr;
+        if (!dflash_slots.mark_taps_ingested(slot, pos0, rows, serr)) {
+            std::fprintf(stderr, "[glimmer] batch DFlash prefill ingest state error slot=%d: %s\n",
+                         slot, serr.c_str());
+            return false;
+        }
+        kernels::k_set_int<<<1, 1, 0, dw.stream>>>(dw.d_pos, pos0);
+        std::vector<__half> ks, vs;
+        dflash_ring_vecs(slot, ks, vs);
+        const float* taps = dw.taps +
+            static_cast<size_t>(taps_row0) * 5u * static_cast<size_t>(model.cfg.n_embd);
+        ingest_draft_taps_body(rows, taps, &ks, &vs);
+        return true;
+    }
+
+    void dflash_round_buffers_alloc(int rows_needed) {
+        const size_t want = static_cast<size_t>(std::max(rows_needed, 1));
+        if (h_dflash_offered.count() < want) h_dflash_offered.alloc(want);
+        if (h_dflash_argmax.count() < want) h_dflash_argmax.alloc(want);
+        if (h_dflash_sids.count() < want) h_dflash_sids.alloc(want);
+        if (h_dflash_spos.count() < want) h_dflash_spos.alloc(want);
+    }
+
+    bool batch_dflash_spec_round(const std::vector<int>& step_slots, int B_run,
+                                 bool all_greedy_no_pen, bool stage_pipeline,
+                                 std::vector<BatchSlotStep>& out_steps) {
+        const auto& dc = model.df_cfg;
+        const auto& cfg = model.cfg;
+        const int W = dc.block_size;   // 16
+        const int rows_needed = B_run * W;
+        DFlashBatchGate gate;
+        gate.flag_enabled = flags.batch_dflash && dflash_ring != nullptr;
+        gate.draft_loaded = dc.enabled;
+        gate.paged_batch = paged_batch_active;
+        gate.greedy_all = all_greedy_no_pen;
+        gate.cpu_ffn = has_cpu_ffn;
+        gate.prof_ops = prof_ops || prof_ops_active;
+        gate.stage_pipeline = stage_pipeline;
+        gate.host_selector = model.selector_on_host;
+        gate.headmajor_fp16 = kv_headmajor_fp16;
+        gate.p2p_ok = p2p_ok;
+        gate.gpu_embed = can_gpu_embed();
+        gate.ring_cap_ok = condloop::draft_ring_cap_valid(draft_kv_ring_cap, draft_sw_win, max_ctx);
+        gate.num_gpus = model.num_gpus;
+        gate.width = W;
+        gate.block_size = dc.block_size;
+        gate.max_ctx = max_ctx;
+        gate.rows_cap = std::min(kMaxChunk, max_logit_rows);
+        gate.rows_needed = rows_needed;
+        if (!dflash_batch_gate_open(gate)) return false;
+
+        // Per-slot proposal eligibility + verify-window page admission. Any
+        // rejection falls back to the plain step for the whole round (v0).
+        for (int i = 0; i < B_run; ++i) {
+            const int slot = step_slots[static_cast<size_t>(i)];
+            const auto& st = batch_slots_state[static_cast<size_t>(slot)];
+            const int rem_gen = st.max_tokens - st.generated;
+            std::string serr;
+            if (rem_gen < 2 || static_cast<int64_t>(st.pos) + W > max_ctx ||
+                !dflash_slots.can_propose(slot, st.pos, serr)) {
+                return false;
+            }
+            std::string perr;
+            if (!prepare_slot_pages(slot, st.pos, W, perr)) {
+                std::fprintf(stderr,
+                             "[glimmer] batch DFlash slot %d verify-window admission failed: %s; plain step\n",
+                             slot, perr.c_str());
+                return false;
+            }
+        }
+
+        dflash_round_buffers_alloc(rows_needed);
+        auto& dw = ws[model.draft_device];
+        const int draft_dev = model.draft_device;
+
+        // 1. Per-slot draft proposals (sequential chains on the draft device).
+        GLIMMER_CUDA_CHECK(cudaSetDevice(draft_dev));
+        std::vector<__half> ring_ks, ring_vs;
+        for (int i = 0; i < B_run; ++i) {
+            const int slot = step_slots[static_cast<size_t>(i)];
+            auto& st = batch_slots_state[static_cast<size_t>(slot)];
+            const int32_t anchor = st.last_token;
+            std::string serr;
+            if (!dflash_slots.begin_proposal(slot, st.pos, anchor, serr)) {
+                std::fprintf(stderr, "[glimmer] batch DFlash proposal state error slot=%d: %s\n",
+                             slot, serr.c_str());
+                return false;
+            }
+            dflash_ring_vecs(slot, ring_ks, ring_vs);
+            // Anchor embedding through the CPU dequant path (the GPU gather
+            // table lives on device 0; the draft device may differ).
+            wait_h_emb();
+            model.dequant_embeddings_to_f32(&anchor, 1, h_emb.get(), false);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                dw.df_x, h_emb.get(), static_cast<size_t>(dc.n_embd) * sizeof(float),
+                cudaMemcpyHostToDevice, dw.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(dw.ev_emb_h2d.get(), dw.stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = draft_dev;
+            h_df_anchor.get()[0] = anchor;
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                dw.df_anchor, h_df_anchor.get(), sizeof(int32_t),
+                cudaMemcpyHostToDevice, dw.stream));
+            kernels::k_set_int<<<1, 1, 0, dw.stream>>>(dw.d_pos, st.pos);
+            kernels::k_set_int<<<1, 1, 0, dw.stream>>>(dw.df_d_kv_len, st.pos + W);
+            const auto* dstate = dflash_slots.get(slot);
+            kernels::k_set_int<<<1, 1, 0, dw.stream>>>(
+                dw.df_d_min_pos, static_cast<int>(dstate->draft_min_valid_pos));
+            draft_propose_body_gpu(dw, /*gpu_anchor_emb=*/false, /*gpu_sel_in_graph=*/true,
+                                   &ring_ks, &ring_vs);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_dflash_offered.get() + static_cast<size_t>(i) * W, dw.df_ids,
+                static_cast<size_t>(W) * sizeof(int32_t), cudaMemcpyDeviceToHost, dw.stream));
+        }
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(dw.stream));
+        for (int i = 0; i < B_run; ++i) {
+            const int slot = step_slots[static_cast<size_t>(i)];
+            std::string serr;
+            if (!dflash_slots.set_offered_tokens(
+                    slot, h_dflash_offered.get() + static_cast<size_t>(i) * W, W, serr)) {
+                throw std::logic_error(std::string("batch DFlash offered-token state error: ") + serr);
+            }
+        }
+
+        // 2. Verify rows (slot-major): row i*W+j feeds offered[i*W+j] at pos+j.
+        for (int i = 0; i < B_run; ++i) {
+            const int slot = step_slots[static_cast<size_t>(i)];
+            const auto& st = batch_slots_state[static_cast<size_t>(slot)];
+            for (int j = 0; j < W; ++j) {
+                const size_t r = static_cast<size_t>(i) * W + j;
+                h_dflash_sids.get()[r] = slot;
+                h_dflash_spos.get()[r] = st.pos + j;
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        auto& w0 = ws[0];
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w0.d_tok_ids, h_dflash_offered.get(),
+            static_cast<size_t>(rows_needed) * sizeof(int32_t), cudaMemcpyHostToDevice, w0.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w0.d_prefill_slot_ids, h_dflash_sids.get(),
+            static_cast<size_t>(rows_needed) * sizeof(int32_t), cudaMemcpyHostToDevice, w0.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w0.d_prefill_slot_pos, h_dflash_spos.get(),
+            static_cast<size_t>(rows_needed) * sizeof(int32_t), cudaMemcpyHostToDevice, w0.stream));
+        gather_embed_gpu(w0, w0.d_tok_ids, w0.res, rows_needed, /*rms_norm=*/true);
+
+        // 3. One verify forward with tap capture; per-row greedy argmax lands
+        // in ws[tail].d_batch_argmax (enlarged for B_run*W rows under the flag).
+        forward_paged_body(rows_needed, w0.d_prefill_slot_ids, w0.d_prefill_slot_pos,
+                           LogitMode::AllGreedyArgmax, /*capture_taps=*/true,
+                           /*is_batched_decode=*/true);
+
+        const int td = tail_device();
+        auto& tw = ws[td];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            h_dflash_argmax.get(), tw.d_batch_argmax,
+            static_cast<size_t>(rows_needed) * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, tw.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+
+        // 4. Per-slot accept/reject, state advance, post-verify tap ingest,
+        // and one BatchSlotStep per committed token (consumers process the
+        // vector sequentially; multiple entries per slot are legal).
+        const uint64_t prev_fence = batch_fence++;
+        kv_pool.complete_release(prev_fence);
+        for (int i = 0; i < B_run; ++i) {
+            const int slot = step_slots[static_cast<size_t>(i)];
+            auto& st = batch_slots_state[static_cast<size_t>(slot)];
+            const int pos0 = st.pos;
+            const int rem_gen = st.max_tokens - st.generated;
+            const int32_t* verified = h_dflash_argmax.get() + static_cast<size_t>(i) * W;
+            const int32_t* offered = h_dflash_offered.get() + static_cast<size_t>(i) * W;
+            const DFlashBatchCommit c = dflash_batch_compute_commit(
+                verified, offered, W, rem_gen, cfg.eos_id, cfg.eot_id);
+
+            std::string serr;
+            uint8_t mask[kDFlashBatchMaxDraft] = {};
+            for (int j = 0; j < c.accepted; ++j) mask[static_cast<size_t>(j)] = 1;
+            if (!dflash_slots.record_acceptance(slot, mask, W, serr)) {
+                throw std::logic_error(std::string("batch DFlash acceptance state error: ") + serr);
+            }
+            if (!dflash_slots.mark_taps_ingested(slot, pos0, c.commit_n, serr)) {
+                throw std::logic_error(std::string("batch DFlash commit ingest state error: ") + serr);
+            }
+
+            st.pos += c.commit_n;
+            const int64_t evicted = static_cast<int64_t>(st.pos) - batch_swa_cap;
+            if (evicted > st.swa_oldest) st.swa_oldest = evicted;
+            for (int j = 0; j < c.emitted; ++j) {
+                st.generated += 1;
+                st.last_token = c.tokens[static_cast<size_t>(j)];
+                st.all_tokens.push_back(c.tokens[static_cast<size_t>(j)]);
+            }
+
+            // Post-verify tap ingest: verified taps -> slot draft ring at pos0.
+            GLIMMER_CUDA_CHECK(cudaSetDevice(draft_dev));
+            kernels::k_set_int<<<1, 1, 0, dw.stream>>>(dw.d_pos, pos0);
+            dflash_ring_vecs(slot, ring_ks, ring_vs);
+            const float* taps = dw.taps +
+                static_cast<size_t>(i) * W * 5u * static_cast<size_t>(cfg.n_embd);
+            ingest_draft_taps_body(c.commit_n, taps, &ring_ks, &ring_vs);
+
+            const bool hit_eos = c.hit_eos;
+            const bool hit_len = (st.generated >= st.max_tokens) || (st.pos >= max_ctx);
+            for (int j = 0; j < c.emitted; ++j) {
+                BatchSlotStep step;
+                step.slot = slot;
+                step.token_id = c.tokens[static_cast<size_t>(j)];
+                step.generated = st.generated - (c.emitted - 1 - j);
+                step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
+                if (j == c.emitted - 1 && (hit_eos || hit_len)) {
+                    step.finished = true;
+                    step.finish_reason = hit_eos ? "stop" : "length";
+                }
+                out_steps.push_back(std::move(step));
+            }
+            if (hit_eos || hit_len) {
+                st.active = false;
+                kv_pool.release_from(slot, 0, batch_fence);
+                clear_batch_radix_swa_snapshot_for_slot(slot);
+                st.all_tokens.clear();
+                st.pen_hist.clear();
+                std::string cerr2;
+                dflash_slots.cancel_slot(slot, cerr2);
+            }
+        }
+        return true;
     }
 
     // ---- Paged Multi-Request Continuous Batching (C1..C64) Helpers ----
@@ -9599,6 +9944,7 @@ struct GlimmerEngine::Impl {
 
     void release_solo_paged_slot0() {
         if (!paged_batch_active) return;
+        dflash_slot_reset(0);
         kv_pool.release_from(0, 0, batch_fence);
         for (int dev = 0; dev < model.num_gpus; ++dev) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
@@ -9634,6 +9980,7 @@ struct GlimmerEngine::Impl {
     void batch_cancel_impl(int slot) {
         if (slot < 0 || slot >= parallel_slots) return;
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
+        dflash_slot_reset(slot);
         auto snapshot_clear_guard = make_glimmer_scope_exit([this, slot]() noexcept {
             clear_batch_radix_swa_snapshot_for_slot(slot);
         });
@@ -9910,6 +10257,26 @@ struct GlimmerEngine::Impl {
         }
 
         int prefill_chunks_run = 0;
+        // Batched DFlash-2 (opt-in): initialize this slot's draft state before
+        // any tap ingest. A failed init leaves the slot non-speculative
+        // (can_propose fails closed); the plain path is unaffected.
+        if (flags.batch_dflash && dflash_ring != nullptr) {
+            std::string serr;
+            if (!dflash_slots.begin_slot(slot, serr)) {
+                std::fprintf(stderr, "[glimmer] batch DFlash slot %d begin failed: %s\n",
+                             slot, serr.c_str());
+                dflash_slots.cancel_slot(slot, serr);
+            }
+        }
+        // Batched DFlash-2 (opt-in): ingest the draft ring from the prompt's
+        // last draft-SWA window so the first speculative round has real taps.
+        // Prefix-reused slots (reused > 0) stay non-speculative in v0.
+        const bool df_prefill_taps = flags.batch_dflash && dflash_ring != nullptr &&
+                                     model.df_cfg.enabled && reused == 0 &&
+                                     draft_kv_ring_cap > 0 && draft_sw_win > 0;
+        const int64_t df_tap_start = df_prefill_taps
+            ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) - draft_sw_win)
+            : 0;
         for (int off = reused; off < prefix_end;) {
             int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             // Capture on an exact 64-token boundary even when the regular batch
@@ -9918,9 +10285,19 @@ struct GlimmerEngine::Impl {
                 radix_new_checkpoint_tokens < off + chunk) {
                 chunk = radix_new_checkpoint_tokens - off;
             }
+            const bool chunk_taps = df_prefill_taps &&
+                (static_cast<int64_t>(off) + chunk) > df_tap_start;
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off,
-                                           LogitMode::None, false, out_err)) {
+                                           LogitMode::None, chunk_taps, out_err)) {
                 return false;
+            }
+            if (chunk_taps) {
+                const int64_t ing_start = std::max<int64_t>(off, df_tap_start);
+                if (!ingest_dflash_prefill_rows(slot, static_cast<int>(ing_start),
+                                                static_cast<int>(off + chunk - ing_start),
+                                                static_cast<int>(ing_start - off))) {
+                    return false;
+                }
             }
             const int next_off = off + chunk;
             if (!radix_checkpoint_saved && radix_new_checkpoint_tokens > 0 &&
@@ -9942,8 +10319,16 @@ struct GlimmerEngine::Impl {
         }
         {
             const LogitMode lm = greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw;
+            // Batched DFlash-2 (opt-in): the chunk loop stops at n_prompt-1, so
+            // capture+ingest the final prompt token's taps here to close the
+            // ring coverage exactly at st.pos == n_prompt.
+            const bool df_final_taps = df_prefill_taps && n_prompt >= 1;
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + (n_prompt - 1), 1,
-                                           n_prompt - 1, lm, false, out_err)) {
+                                           n_prompt - 1, lm, df_final_taps, out_err)) {
+                return false;
+            }
+            if (df_final_taps &&
+                !ingest_dflash_prefill_rows(slot, n_prompt - 1, 1, 0)) {
                 return false;
             }
         }
@@ -10001,6 +10386,7 @@ struct GlimmerEngine::Impl {
             st.all_tokens.push_back(tok);
         } else {
             st.active = false;
+            dflash_slot_reset(slot);
             kv_pool.release_from(slot, 0, batch_fence);
             sync_all_gpu_streams();
             clear_batch_radix_swa_snapshot_for_slot(slot, true);
@@ -10056,6 +10442,7 @@ struct GlimmerEngine::Impl {
                 step.finished = true;
                 step.finish_reason = hit_eos ? "stop" : "length";
                 st.active = false;
+                dflash_slot_reset(s);
                 clear_batch_radix_swa_snapshot_for_slot(s);
             }
             out_steps.push_back(std::move(step));
@@ -10134,6 +10521,15 @@ struct GlimmerEngine::Impl {
             stage_plan = make_stage_pipeline_plan(
                 flags.stage_pipeline, p2p_ok, model.num_gpus, ordered_stage_layout, B_exec);
             stage_pipeline = stage_plan.enabled;
+        }
+
+        // Batched DFlash-2 speculative round (opt-in GLIMMER_EXPERIMENTAL_BATCH_DFLASH,
+        // default OFF). When the gate is open it commits multiple tokens per slot
+        // and fills out_steps itself; otherwise the plain 1-token step below
+        // proceeds with the historical behavior.
+        if (batch_dflash_spec_round(step_slots, B_run, all_greedy_no_pen,
+                                    stage_pipeline, out_steps)) {
+            return true;
         }
 
         StagePipelineHostInputBank* stage_input_bank = nullptr;
@@ -10421,6 +10817,7 @@ struct GlimmerEngine::Impl {
                 step.finish_reason = hit_eos ? "stop" : "length";
                 st.active = false;
                 kv_pool.release_from(s, 0, batch_fence);
+                dflash_slot_reset(s);
                 clear_batch_radix_swa_snapshot_for_slot(s);
                 st.all_tokens.clear();
                 st.pen_hist.clear();

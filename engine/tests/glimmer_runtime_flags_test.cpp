@@ -4,6 +4,7 @@
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_stage_pipeline.hpp"
+#include "glimmer_dflash_batch_state.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -217,6 +218,7 @@ void test_defaults() {
     CHECK(!f.volta_paged_splitk);
     CHECK(!f.stage_pipeline);
     CHECK(!f.stage_graphs);
+    CHECK(!f.batch_dflash);
     CHECK(!f.vision_gpu_fast);
     CHECK(!f.vision_gpu_resident);
     CHECK(f.vision_fast_mode() == VisionFastMode::Off);
@@ -264,6 +266,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_GRAPHS", "ON"},
+        {"GLIMMER_EXPERIMENTAL_BATCH_DFLASH", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
         {"GLIMMER_PACK_Q4K", "false"},
@@ -308,6 +311,7 @@ void test_all_env_vars_parsed() {
     CHECK(f.volta_paged_splitk);
     CHECK(f.stage_pipeline);
     CHECK(f.stage_graphs);
+    CHECK(f.batch_dflash);
     CHECK(f.vision_gpu_fast);
     CHECK(f.vision_gpu_resident);
     CHECK(f.vision_fast_mode() == VisionFastMode::Resident);
@@ -473,6 +477,94 @@ void test_sm86_tristate_and_int8_prefill() {
     CHECK(fb.q4k_group_repack_override == -1 && !fb.q4k_group_repack);
     CHECK(fb.kvq_tc_split_override == -1 && !fb.kvq_tc_split);
     CHECK(!fb.sm86_int8_prefill);
+}
+
+void test_dflash_batch_ring_layout() {
+    using namespace strata::glimmer;
+    DFlashBatchRingLayout layout;
+    std::string err;
+    CHECK(layout.init(8, 5, 2080, 8, 128, err));
+    CHECK(layout.total_bytes == 8ull * 5ull * 2ull * 2080ull * 8ull * 128ull * sizeof(uint16_t));
+    uint64_t k0 = 0, v0 = 0, k1 = 0, last = 0;
+    CHECK(layout.element_offset(0, 0, 0, false, k0));
+    CHECK(layout.element_offset(0, 0, 0, true, v0));
+    CHECK(layout.element_offset(1, 0, 0, false, k1));
+    CHECK(layout.element_offset(7, 4, 2079, true, last));
+    CHECK(k0 != v0 && k0 != k1 && last < layout.total_elements);
+    uint64_t off = 0, bytes = 0;
+    CHECK(layout.byte_range(7, 4, 2048, 32, true, off, bytes));
+    CHECK(bytes == 32ull * 8ull * 128ull * sizeof(uint16_t));
+    CHECK(!layout.byte_range(7, 4, 2048, 64, true, off, bytes));
+    CHECK(!layout.element_offset(8, 0, 0, false, off));
+    DFlashBatchRingLayout invalid;
+    CHECK(!invalid.init(8, 5, std::numeric_limits<uint64_t>::max(), 8, 128, err));
+}
+
+void test_dflash_batch_slot_state_isolation() {
+    using namespace strata::glimmer;
+    std::string err;
+    DFlashBatchSlotTable slots;
+    CHECK(slots.init(8, 64, 32, err));
+    CHECK(slots.begin_slot(0, err));
+    CHECK(slots.begin_slot(1, err));
+
+    CHECK(slots.mark_taps_ingested(0, 0, 128, err));
+    CHECK(slots.mark_taps_ingested(1, 0, 32, err));
+    CHECK(slots.can_propose(0, 128, err));
+    CHECK(!slots.can_propose(0, 127, err));
+    CHECK(slots.can_propose(1, 32, err));
+    CHECK(!slots.can_propose(1, 33, err));
+    CHECK(!slots.can_propose(0, 128 - 48, err)); // 80-token context exceeds the 64-token ring
+
+    const int32_t ids[] = {41, 42, 43};
+    CHECK(slots.begin_proposal(0, 128, 99, err));
+    CHECK(slots.set_offered_tokens(0, ids, 3, err));
+    const uint8_t accepted[] = {1, 1};
+    CHECK(slots.record_acceptance(0, accepted, 2, err));
+    CHECK(slots.get(0)->accepted_count == 2);
+    CHECK(slots.get(1)->draft_kv_len == 32 && !slots.get(1)->proposal_pending);
+    const uint8_t non_prefix_accept[] = {1, 0, 1};
+    CHECK(slots.begin_proposal(0, 128, 99, err));
+    CHECK(slots.set_offered_tokens(0, ids, 3, err));
+    CHECK(!slots.record_acceptance(0, non_prefix_accept, 3, err));
+
+    const uint64_t generation_before = slots.get(0)->generation;
+    CHECK(slots.cancel_slot(0, err));
+    CHECK(!slots.get(0)->active);
+    CHECK(slots.get(1)->active && slots.can_propose(1, 32, err));
+    CHECK(slots.begin_slot(0, err));
+    CHECK(slots.get(0)->generation > generation_before);
+    CHECK(!slots.get(0)->draft_kv_valid && slots.get(0)->draft_kv_len == 0);
+    CHECK(slots.mark_taps_ingested(0, 0, 16, err));
+    CHECK(slots.can_propose(0, 16, err));
+}
+
+void test_dflash_batch_prefix_copy_requires_payload_completion() {
+    using namespace strata::glimmer;
+    std::string err;
+    DFlashBatchSlotTable slots;
+    CHECK(slots.init(4, 64, 32, err));
+    CHECK(slots.begin_slot(0, err));
+    CHECK(slots.begin_slot(1, err));
+    CHECK(slots.mark_taps_ingested(0, 0, 150, err));
+
+    DFlashPrefixCopyPlan plan;
+    CHECK(slots.begin_prefix_copy(0, 1, 150, plan, err));
+    CHECK(plan.source_slot == 0 && plan.destination_slot == 1);
+    CHECK(plan.absolute_start == 86 && plan.token_count == 64);
+    CHECK(plan.ring_offset == 22 && plan.first_segment_tokens == 42 &&
+           plan.second_segment_tokens == 22);
+    CHECK(!slots.can_propose(1, 150, err));
+    CHECK(slots.complete_prefix_copy(plan, err));
+    CHECK(slots.get(1)->draft_kv_valid && slots.can_propose(1, 150, err));
+
+    CHECK(slots.begin_slot(2, err) == true);
+    CHECK(slots.begin_prefix_copy(0, 2, 150, plan, err));
+    const auto stale = plan;
+    CHECK(slots.cancel_slot(2, err));
+    CHECK(slots.begin_slot(2, err));
+    CHECK(!slots.complete_prefix_copy(stale, err));
+    CHECK(!slots.get(2)->draft_kv_valid);
 }
 
 void test_stage_pipeline_plan() {
@@ -964,6 +1056,194 @@ void test_batch_radix_swa_snapshot_zero_tail_boundaries() {
     CHECK(!strata::glimmer::copy_swa_ring_rows_zero_tail(&byte, &byte, 1, 1, 0));
 }
 
+// Batched DFlash-2 (opt-in) host tests: accept/reject commit math, per-slot
+// state cleanup balance, and the round eligibility gate. These mirror the
+// engine's batch_dflash_spec_round bookkeeping without any CUDA dependency.
+void test_dflash_batch_acceptance_reject() {
+    using namespace strata::glimmer;
+    constexpr int kEos = 2, kW = 16;
+
+    // Full acceptance: verified[i] == offered[i+1] for every row.
+    {
+        int32_t verified[kW], offered[kW];
+        offered[0] = 7; // anchor
+        for (int i = 1; i < kW; ++i) offered[i] = 100 + i;
+        for (int i = 0; i < kW; ++i) verified[i] = offered[i + 1 < kW ? i + 1 : i];
+        // Last row's prediction is unconstrained; make it differ so acceptance
+        // stops at kW-1 by the prefix rule.
+        verified[kW - 1] = 999;
+        const auto c = dflash_batch_compute_commit(verified, offered, kW, 64, kEos, kEos + 1);
+        CHECK(c.accepted == kW - 1);
+        CHECK(c.commit_n == kW);
+        CHECK(c.emitted == kW);
+        CHECK(!c.hit_eos);
+        CHECK(c.tokens[0] == 101 && c.tokens[kW - 2] == 100 + kW - 1);
+        CHECK(c.tokens[kW - 1] == 999);
+    }
+    // Immediate reject: the target disagrees with the first draft token.
+    {
+        int32_t verified[kW] = {55, 56, 57, 58, 59, 60, 61, 62,
+                                63, 64, 65, 66, 67, 68, 69, 70};
+        int32_t offered[kW] = {7, 8, 9, 10, 11, 12, 13, 14,
+                               15, 16, 17, 18, 19, 20, 21, 22};
+        const auto c = dflash_batch_compute_commit(verified, offered, kW, 64, kEos, kEos + 1);
+        CHECK(c.accepted == 0);
+        CHECK(c.commit_n == 1);
+        CHECK(c.emitted == 1);
+        CHECK(c.tokens[0] == 55);
+    }
+    // Mid reject: prefix of 3 draft tokens confirmed, 4th wrong.
+    {
+        int32_t offered[kW] = {7, 101, 102, 103, 200, 201, 202, 203,
+                               204, 205, 206, 207, 208, 209, 210, 211};
+        int32_t verified[kW] = {101, 102, 103, 777, 888, 999, 111, 222,
+                                333, 444, 555, 666, 777, 888, 999, 123};
+        const auto c = dflash_batch_compute_commit(verified, offered, kW, 64, kEos, kEos + 1);
+        CHECK(c.accepted == 3);
+        CHECK(c.commit_n == 4);
+        CHECK(c.emitted == 4);
+        CHECK(c.tokens[0] == 101 && c.tokens[1] == 102 && c.tokens[2] == 103);
+        CHECK(c.tokens[3] == 777); // the corrected token from the verify row
+    }
+    // EOS truncation: commit_n stays full, emission stops at the EOS token.
+    {
+        int32_t offered[kW] = {7, 101, 102, 103, 104, 105, 106, 107,
+                               108, 109, 110, 111, 112, 113, 114, 115};
+        int32_t verified[kW] = {101, 102, 103, kEos, 105, 106, 107, 108,
+                                109, 110, 111, 112, 113, 114, 115, 116};
+        const auto c = dflash_batch_compute_commit(verified, offered, kW, 64, kEos, kEos + 1);
+        CHECK(c.accepted == 3);
+        CHECK(c.commit_n == 4);
+        CHECK(c.emitted == 4);
+        CHECK(c.hit_eos);
+        CHECK(c.tokens[3] == kEos);
+    }
+    // Generation cap: only `remaining_generation` tokens are emitted, but the
+    // full commit_n still advances the target position (KV rows are real).
+    {
+        int32_t offered[kW] = {7, 101, 102, 103, 104, 105, 106, 107,
+                               108, 109, 110, 111, 112, 113, 114, 115};
+        int32_t verified[kW] = {101, 102, 103, 104, 105, 106, 107, 108,
+                                109, 110, 111, 112, 113, 114, 115, 999};
+        const auto c = dflash_batch_compute_commit(verified, offered, kW, 2, kEos, kEos + 1);
+        CHECK(c.accepted == kW - 1);
+        CHECK(c.commit_n == kW);
+        CHECK(c.emitted == 2);
+        CHECK(!c.hit_eos);
+        const auto c0 = dflash_batch_compute_commit(verified, offered, kW, 0, kEos, kEos + 1);
+        CHECK(c0.commit_n == kW && c0.emitted == 0);
+    }
+    // Degenerate inputs fail closed (empty result).
+    {
+        const auto cn = dflash_batch_compute_commit(nullptr, nullptr, kW, 64, kEos, kEos + 1);
+        CHECK(cn.commit_n == 0 && cn.emitted == 0);
+        int32_t verified[kW] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        int32_t offered[kW] = {7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+        const auto cb = dflash_batch_compute_commit(verified, offered, 0, 64, kEos, kEos + 1);
+        CHECK(cb.commit_n == 0);
+    }
+}
+
+void test_dflash_batch_slot_cleanup_balance() {
+    using namespace strata::glimmer;
+    std::string err;
+    DFlashBatchSlotTable slots;
+    CHECK(slots.init(4, 64, 32, err));
+
+    // Full lifecycle: begin -> ingest -> open proposal -> cancel WITHOUT
+    // recording acceptance. Cancel must reset everything and bump the
+    // generation so a stale completion can never land.
+    CHECK(slots.begin_slot(1, err));
+    CHECK(slots.mark_taps_ingested(1, 0, 40, err));
+    CHECK(slots.begin_proposal(1, 40, 9, err));
+    const int32_t ids[4] = {9, 11, 12, 13};
+    CHECK(slots.set_offered_tokens(1, ids, 4, err));
+    const uint64_t gen_before = slots.get(1)->generation;
+    CHECK(slots.cancel_slot(1, err));
+    CHECK(!slots.get(1)->active && !slots.get(1)->draft_kv_valid);
+    CHECK(slots.get(1)->draft_kv_len == 0 && !slots.get(1)->proposal_pending);
+    CHECK(slots.get(1)->offered_count == 0 && !slots.get(1)->draft_coverage_set);
+    CHECK(slots.get(1)->generation > gen_before);
+    CHECK(!slots.can_propose(1, 40, err));
+
+    // Re-admit after cancel starts clean (no residual offered/acceptance data).
+    CHECK(slots.begin_slot(1, err));
+    CHECK(slots.get(1)->offered_count == 0 && slots.get(1)->accepted_count == 0);
+    CHECK(slots.mark_taps_ingested(1, 0, 16, err));
+    CHECK(slots.can_propose(1, 16, err));
+
+    // Windowed (gapped) first ingest: a long prompt ingests only its last
+    // draft-SWA window; positions below coverage_start stay unreadable.
+    CHECK(slots.begin_slot(2, err));
+    CHECK(slots.mark_taps_ingested(2, 100, 32, err)); // gap [0,100), covers the 32-window
+    CHECK(slots.get(2)->draft_coverage_start == 100);
+    CHECK(slots.get(2)->draft_min_valid_pos == 100);
+    CHECK(slots.can_propose(2, 132, err));
+    CHECK(!slots.can_propose(2, 133, err));
+    // A second gap or an overlapping re-ingest must fail closed.
+    CHECK(!slots.mark_taps_ingested(2, 200, 4, err));
+    CHECK(!slots.mark_taps_ingested(2, 50, 4, err));
+    // Contiguous append after the window: min_valid never regresses below the
+    // coverage start even when len - ring_capacity would.
+    CHECK(slots.mark_taps_ingested(2, 132, 10, err));
+    CHECK(slots.get(2)->draft_kv_len == 142);
+    CHECK(slots.get(2)->draft_min_valid_pos == 100);
+    CHECK(slots.can_propose(2, 142, err));
+
+    // Repeated cancel/re-admit cycles do not accumulate state (fixed table).
+    for (int cycle = 0; cycle < 8; ++cycle) {
+        CHECK(slots.begin_slot(3, err));
+        CHECK(slots.mark_taps_ingested(3, 0, 8, err));
+        CHECK(slots.begin_proposal(3, 8, 1, err));
+        CHECK(slots.set_offered_tokens(3, ids, 4, err));
+        CHECK(slots.cancel_slot(3, err));
+        CHECK(!slots.get(3)->active && slots.get(3)->draft_kv_len == 0);
+    }
+    CHECK(slots.size() == 4);
+}
+
+void test_dflash_batch_eligibility_gate() {
+    using namespace strata::glimmer;
+    DFlashBatchGate base;
+    base.flag_enabled = true;
+    base.draft_loaded = true;
+    base.paged_batch = true;
+    base.greedy_all = true;
+    base.p2p_ok = true;
+    base.gpu_embed = true;
+    base.ring_cap_ok = true;
+    base.num_gpus = 4;
+    base.width = 16;
+    base.block_size = 16;
+    base.max_ctx = 262144;
+    base.rows_cap = 256;
+    base.rows_needed = 128; // 8 slots x 16
+    CHECK(dflash_batch_gate_open(base));
+
+    // Every disabling condition closes the gate on its own.
+    {
+        auto g = base; g.flag_enabled = false; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.draft_loaded = false; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.paged_batch = false; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.greedy_all = false; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.cpu_ffn = true; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.prof_ops = true; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.stage_pipeline = true; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.host_selector = true; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.headmajor_fp16 = true; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.p2p_ok = false; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.gpu_embed = false; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.ring_cap_ok = false; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.num_gpus = 1; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.width = 8; CHECK(!dflash_batch_gate_open(g));   // != block_size
+        g = base; g.width = 0; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.max_ctx = 17; CHECK(!dflash_batch_gate_open(g)); // < block+2
+        g = base; g.rows_needed = 0; CHECK(!dflash_batch_gate_open(g));
+        g = base; g.rows_needed = 257; CHECK(!dflash_batch_gate_open(g)); // > rows_cap
+        g = base; g.rows_needed = 256; CHECK(dflash_batch_gate_open(g));  // boundary: fits
+    }
+}
+
 } // namespace
 
 int main() {
@@ -997,6 +1277,12 @@ int main() {
     bad += run("batch_radix_snapshot_release_lifecycle", test_batch_radix_snapshot_release_lifecycle);
     bad += run("batch_radix_swa_snapshot_zero_tail_boundaries", test_batch_radix_swa_snapshot_zero_tail_boundaries);
     bad += run("from_process_env_smoke", test_from_process_env_smoke);
+    bad += run("dflash_batch_ring_layout", test_dflash_batch_ring_layout);
+    bad += run("dflash_batch_slot_state_isolation", test_dflash_batch_slot_state_isolation);
+    bad += run("dflash_batch_prefix_copy_requires_payload_completion", test_dflash_batch_prefix_copy_requires_payload_completion);
+    bad += run("dflash_batch_acceptance_reject", test_dflash_batch_acceptance_reject);
+    bad += run("dflash_batch_slot_cleanup_balance", test_dflash_batch_slot_cleanup_balance);
+    bad += run("dflash_batch_eligibility_gate", test_dflash_batch_eligibility_gate);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,
                      "glimmer_runtime_flags_test FAILED: %d check failure(s) in %d test(s)\n",

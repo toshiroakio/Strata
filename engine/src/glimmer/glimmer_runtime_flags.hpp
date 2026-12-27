@@ -294,6 +294,7 @@ struct GlimmerRuntimeFlags {
     bool volta_paged_splitk = false;       // GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK
     bool stage_pipeline = false;           // GLIMMER_EXPERIMENTAL_STAGE_PIPELINE
     bool stage_graphs = false;              // GLIMMER_EXPERIMENTAL_STAGE_GRAPHS
+    bool batch_dflash = false;              // GLIMMER_EXPERIMENTAL_BATCH_DFLASH
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
 
@@ -436,6 +437,7 @@ struct GlimmerRuntimeFlags {
         f.volta_paged_splitk = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK"), false);
         f.stage_pipeline = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_PIPELINE"), false);
         f.stage_graphs = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_GRAPHS"), false);
+        f.batch_dflash = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_BATCH_DFLASH"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
 
