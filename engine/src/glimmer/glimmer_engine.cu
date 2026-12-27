@@ -62,6 +62,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -72,6 +73,12 @@
 namespace strata::glimmer {
 
 namespace {
+
+thread_local const char* g_glimmer_startup_phase = "Impl initializer";
+
+inline void set_glimmer_startup_phase(const char* phase) noexcept {
+    g_glimmer_startup_phase = phase;
+}
 
 inline double now_sec() {
     using clk = std::chrono::steady_clock;
@@ -1808,7 +1815,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    explicit Impl(const GlimmerEngineOptions& opts)
+    explicit Impl(const GlimmerEngineOptions& opts) try
         : options(opts),
           flags(GlimmerRuntimeFlags::from_process_env()),
           max_ctx(std::max(64, opts.max_context)),
@@ -1857,6 +1864,7 @@ struct GlimmerEngine::Impl {
         use_ze_spec = flags.ze_spec();
         tc16_bm_mode = flags.tc16_bm_mode;
 
+        set_glimmer_startup_phase("device probe and placement planning");
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
         int dev_count = 0;
         GLIMMER_CUDA_CHECK(cudaGetDeviceCount(&dev_count));
@@ -2042,6 +2050,7 @@ struct GlimmerEngine::Impl {
                                        ? opts.split_layer
                                        : ((opts.gpus == 2) ? plan.split_layer : 0);
 
+        set_glimmer_startup_phase("optional mmproj/vision load");
         // 3. Load optional CPU vision encoder & image caches.
         if (opts.image_cache_mib > 0) {
             image_cache.budget = static_cast<size_t>(opts.image_cache_mib) * 1024ULL * 1024ULL;
@@ -2076,6 +2085,7 @@ struct GlimmerEngine::Impl {
 
         load_opts.pack_q4k_sm70 = volta_pack_q4k;
         load_opts.tiles70_sm70 = volta_tiles70;
+        set_glimmer_startup_phase("target and DFlash GGUF weight load");
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
 
@@ -2313,6 +2323,7 @@ struct GlimmerEngine::Impl {
             h_stage_spos.alloc(static_cast<size_t>(kMaxChunk));
         }
 
+        set_glimmer_startup_phase("GPU workspaces and distributed KV allocation");
         // 9. Allocate per-device workspaces, 32 MiB double-buffered tile unpack pool, and KV caches.
         struct VoltaTableRollbackGuard {
             DeviceWorkspace* ws_arr = nullptr;
@@ -2538,7 +2549,8 @@ struct GlimmerEngine::Impl {
             }
 
             // Split-KV + TC16 Split-K scratch
-            if (use_kv_split && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+            if ((use_kv_split || (paged_batch_active && model.num_gpus > 1 && w.sm_major == 7)) &&
+                cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                 const size_t n_ml = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
                                     static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
                 w.kv_part_o_floats = n_ml * static_cast<size_t>(cfg.head_dim);
@@ -2851,6 +2863,7 @@ struct GlimmerEngine::Impl {
             kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
         }
 
+        set_glimmer_startup_phase("host pinned I/O buffers and embedding registration");
         // 10. Host pinned I/O buffers & zero-copy host-mapped embedding registration.
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         h_emb.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
@@ -3002,6 +3015,7 @@ struct GlimmerEngine::Impl {
             }
             std::fprintf(stderr, "\n");
         }
+        set_glimmer_startup_phase("CUDA graph and speculative-loop initialization");
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
         //     gets zero capture/instantiation overhead inside decode_s.
         if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
@@ -3080,6 +3094,11 @@ struct GlimmerEngine::Impl {
         // 12b. Ada sm_89 init-time solo CUDA Graph pre-capture (zero first-request capture tax!).
         prewarm_solo_graphs_ada();
         volta_table_guard.active = false;
+        set_glimmer_startup_phase("startup complete");
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[glimmer] std::bad_alloc during startup phase: %s\n",
+                     g_glimmer_startup_phase ? g_glimmer_startup_phase : "unknown");
+        throw;
     }
 
     ~Impl() {
@@ -7635,11 +7654,26 @@ struct GlimmerEngine::Impl {
                         w.sm_major, w.sm_count, w.stream);
             }
             if (!paged_tc_ok) {
-                kernels::launch_gqa_paged_batched_decode(
-                    lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
-                    d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
-                    B, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+                bool paged_v70_ok = false;
+                if (model.num_gpus > 1 && w.sm_major == 7 && w.kv_part_o != nullptr) {
+                    const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) *
+                                               static_cast<size_t>(cfg.n_head) *
+                                               static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
+                    paged_v70_ok = kernels::launch_gqa_paged_batched_decode_volta_splitk(
+                        lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                        w.kv_part_o_floats, part_ml_cap,
+                        d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, w.stream);
+                }
+                if (!paged_v70_ok) {
+                    kernels::launch_gqa_paged_batched_decode(
+                        lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                        d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+                }
             }
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
