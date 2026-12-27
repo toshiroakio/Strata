@@ -328,7 +328,7 @@ struct HostMappedBuf {
         if (nbytes > pageable_backing.max_size() - kPageAlignmentSlack) {
             std::fprintf(stderr,
                          "[glimmer] HostMappedBuf backing request exceeds vector max_size: "
-                         "device=%d request_bytes=%zu pin_remaining=%zu\\n",
+                         "device=%d request_bytes=%zu pin_remaining=%zu\n",
                          dev, nbytes, pin_remaining);
             throw std::length_error("HostMappedBuf pageable backing size overflow");
         }
@@ -338,7 +338,7 @@ struct HostMappedBuf {
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr,
                          "[glimmer] HostMappedBuf pageable backing allocation failed: "
-                         "device=%d request_bytes=%zu backing_bytes=%zu pin_remaining=%zu\\n",
+                         "device=%d request_bytes=%zu backing_bytes=%zu pin_remaining=%zu\n",
                          dev, nbytes, backing_bytes, pin_remaining);
             throw;
         }
