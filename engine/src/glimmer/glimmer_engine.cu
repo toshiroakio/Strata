@@ -1592,6 +1592,16 @@ struct GlimmerEngine::Impl {
     bool stage_h2d_pending = false;
     bool stage_pipeline_announced = false;
 
+    struct StagePipelineHostInputBank {
+        PinnedBuf<int32_t> slot_ids;
+        PinnedBuf<int32_t> slot_pos;
+        PinnedBuf<int32_t> token_ids;
+        PinnedBuf<float> embeddings;
+        CudaEventGuard h2d_done;
+    };
+    StagePipelineHostInputBank stage_pipeline_host_inputs[StagePipelineHostBankState::kBankCount];
+    StagePipelineHostBankState stage_pipeline_host_bank_state;
+
     // CUDA Graphs: solo per-width W in {1, 2, 4, 8, 16, 32, 64}, draft, and batched decode B in {1, 2, 4, 8, 16, 32, 64}
     // State: 0 = cold (eager warmup to populate cuBLASLt caches), 1 = warm (capture+launch), 2 = captured/attempted.
     cudaGraphExec_t graph_greedy_no_taps[kGraphWidthCount] = {};
@@ -1739,6 +1749,18 @@ struct GlimmerEngine::Impl {
         if (!h_tok_busy) return;
         GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[0].ev_tok_h2d.get()));
         h_tok_busy = false;
+    }
+
+    void ensure_stage_pipeline_host_inputs(int H) {
+        for (auto& bank : stage_pipeline_host_inputs) {
+            if (!bank.slot_ids) bank.slot_ids.alloc(64);
+            if (!bank.slot_pos) bank.slot_pos.alloc(64);
+            if (!bank.token_ids) bank.token_ids.alloc(64);
+            if (!bank.embeddings) {
+                bank.embeddings.alloc(static_cast<size_t>(64) * static_cast<size_t>(H));
+            }
+            if (!bank.h2d_done) bank.h2d_done.create(0, cudaEventDisableTiming);
+        }
     }
 
     int active_target_swa_ring_cap() const noexcept {
@@ -3282,6 +3304,14 @@ struct GlimmerEngine::Impl {
         h_out_ids.reset();
         h_out_acc.reset();
         h_stage_res.reset();
+        for (auto& bank : stage_pipeline_host_inputs) {
+            bank.h2d_done.reset();
+            bank.slot_ids.reset();
+            bank.slot_pos.reset();
+            bank.token_ids.reset();
+            bank.embeddings.reset();
+        }
+        stage_pipeline_host_bank_state.reset();
         h_slot_ids.reset();
         h_slot_pos.reset();
         h_batch_tokens.reset();
@@ -8362,46 +8392,40 @@ struct GlimmerEngine::Impl {
         // Multi-request batched decode (B in 1..64). CUDA Graph capture remains a single-GPU optimization; multi-GPU execution uses the same eager forward body.
         auto& w = ws[0];
         const int B_actual = static_cast<int>(active.size());
-        const int B_pad = batch_bucket(B_actual);
-        const int bidx = batch_bucket_idx(B_pad);
 
-        // 1. Prepare 1 new token page per active slot + stage token IDs (GPU gather) or embeddings & slot metadata.
+        // 1. Prepare slot pages first. For the opt-in P2P pipeline, host input
+        // staging is selected after the actual runnable batch size is known.
         const bool gpu_emb = can_gpu_embed();
-        if (gpu_emb) wait_h_tok();
-        else wait_h_emb();
+        const bool stage_pipeline_candidate =
+            flags.stage_pipeline && p2p_ok && model.num_gpus == 4 &&
+            !has_cpu_ffn && !prof_ops_active;
+        if (!stage_pipeline_candidate) {
+            if (gpu_emb) wait_h_tok();
+            else wait_h_emb();
+        }
         bool all_greedy_no_pen = true;
         std::vector<int> step_slots;
         step_slots.reserve(static_cast<size_t>(B_actual));
         for (int i = 0; i < B_actual; ++i) {
-            const int s = active[static_cast<size_t>(i)];
-            auto& st = batch_slots_state[static_cast<size_t>(s)];
+            const int slot = active[static_cast<size_t>(i)];
+            auto& st = batch_slots_state[static_cast<size_t>(slot)];
             std::string perr;
-            if (!prepare_slot_pages(s, st.pos, 1, perr)) {
+            if (!prepare_slot_pages(slot, st.pos, 1, perr)) {
                 std::fprintf(stderr,
-                             "[glimmer] batch decode slot %d page admission failed: %s; cancelling slot\n",
-                             s, perr.empty() ? "unknown page allocation failure" : perr.c_str());
-                // Out of pages: gracefully terminate this slot so others continue safely.
+                             "[glimmer] batch decode slot %d page admission failed: %s; cancelling slot\\n",
+                             slot, perr.empty() ? "unknown page allocation failure" : perr.c_str());
                 BatchSlotStep step;
-                step.slot = s;
+                step.slot = slot;
                 step.token_id = cfg.eos_id;
                 step.finished = true;
                 step.finish_reason = "length";
                 step.generated = st.generated;
                 step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
                 out_steps.push_back(std::move(step));
-                batch_cancel_impl(s);
+                batch_cancel_impl(slot);
                 continue;
             }
-            const int lane = static_cast<int>(step_slots.size());
-            step_slots.push_back(s);
-            h_slot_ids.get()[lane] = s;
-            h_slot_pos.get()[lane] = st.pos;
-            if (gpu_emb) {
-                h_tok_ids.get()[lane] = st.last_token;
-            } else {
-                model.dequant_embeddings_to_f32(&st.last_token, 1,
-                                                h_emb.get() + static_cast<size_t>(lane) * static_cast<size_t>(H));
-            }
+            step_slots.push_back(slot);
             if (st.opts.temperature > 0.0f || st.opts.penalties_active()) {
                 all_greedy_no_pen = false;
             }
@@ -8411,22 +8435,10 @@ struct GlimmerEngine::Impl {
 
         const int B_exec = batch_bucket(B_run);
         const int exec_bidx = batch_bucket_idx(B_exec);
-        for (int i = B_run; i < B_exec; ++i) {
-            h_slot_ids.get()[i] = -1;
-            h_slot_pos.get()[i] = -1;
-            if (gpu_emb) {
-                h_tok_ids.get()[i] = -1;
-            } else {
-                std::memset(h_emb.get() + static_cast<size_t>(i) * static_cast<size_t>(H),
-                            0, static_cast<size_t>(H) * sizeof(float));
-            }
-        }
-        (void)bidx;
 
         StagePipelinePlan stage_plan{};
         bool stage_pipeline = false;
-        if (flags.stage_pipeline && p2p_ok && model.num_gpus == 4 &&
-            !has_cpu_ffn && !prof_ops_active) {
+        if (stage_pipeline_candidate) {
             bool ordered_stage_layout = !model.layers.empty();
             int previous_stage = -1;
             int stage_transitions = 0;
@@ -8450,26 +8462,103 @@ struct GlimmerEngine::Impl {
                 flags.stage_pipeline, p2p_ok, model.num_gpus, ordered_stage_layout, B_exec);
             stage_pipeline = stage_plan.enabled;
         }
+
+        StagePipelineHostInputBank* stage_input_bank = nullptr;
+        int stage_input_bank_index = -1;
+        int32_t* host_slot_ids = h_slot_ids.get();
+        int32_t* host_slot_pos = h_slot_pos.get();
+        int32_t* host_token_ids = h_tok_ids.get();
+        float* host_embeddings = h_emb.get();
+        if (stage_pipeline) {
+            ensure_stage_pipeline_host_inputs(H);
+            const auto lease = stage_pipeline_host_bank_state.acquire();
+            stage_input_bank_index = lease.bank;
+            auto& bank = stage_pipeline_host_inputs[static_cast<size_t>(lease.bank)];
+            if (lease.wait_bank >= 0) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                GLIMMER_CUDA_CHECK(cudaEventSynchronize(bank.h2d_done.get()));
+                if (!stage_pipeline_host_bank_state.mark_completed(lease.wait_bank)) {
+                    throw std::logic_error("stage pipeline host bank completion state mismatch");
+                }
+                std::fprintf(stderr,
+                             "[glimmer] stage-pipeline host-bank-reuse-wait bank=%d\\n",
+                             lease.wait_bank);
+            }
+            if (lease.overlap_bank >= 0) {
+                std::fprintf(stderr,
+                             "[glimmer] stage-pipeline host-bank-overlap bank=%d previous=%d\\n",
+                             lease.bank, lease.overlap_bank);
+            }
+            stage_input_bank = &bank;
+            host_slot_ids = bank.slot_ids.get();
+            host_slot_pos = bank.slot_pos.get();
+            host_token_ids = bank.token_ids.get();
+            host_embeddings = bank.embeddings.get();
+        } else if (stage_pipeline_candidate) {
+            // The request opted in but its final shape was not pipeline-eligible.
+            if (gpu_emb) wait_h_tok();
+            else wait_h_emb();
+        }
+
+        // Fill only the selected host bank. The previous bank remains immutable
+        // until its own H2D completion event is observed on a future reuse.
+        for (int i = 0; i < B_run; ++i) {
+            const int slot = step_slots[static_cast<size_t>(i)];
+            const auto& st = batch_slots_state[static_cast<size_t>(slot)];
+            host_slot_ids[i] = slot;
+            host_slot_pos[i] = st.pos;
+            if (gpu_emb) {
+                host_token_ids[i] = st.last_token;
+            } else {
+                model.dequant_embeddings_to_f32(
+                    &st.last_token, 1,
+                    host_embeddings + static_cast<size_t>(i) * static_cast<size_t>(H));
+            }
+        }
+        for (int i = B_run; i < B_exec; ++i) {
+            host_slot_ids[i] = -1;
+            host_slot_pos[i] = -1;
+            if (gpu_emb) {
+                host_token_ids[i] = -1;
+            } else {
+                std::memset(host_embeddings + static_cast<size_t>(i) * static_cast<size_t>(H),
+                            0, static_cast<size_t>(H) * sizeof(float));
+            }
+        }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            w.d_slot_ids, host_slot_ids, static_cast<size_t>(B_exec) * sizeof(int32_t),
             cudaMemcpyHostToDevice, w.stream));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            w.d_slot_pos, host_slot_pos, static_cast<size_t>(B_exec) * sizeof(int32_t),
             cudaMemcpyHostToDevice, w.stream));
         if (gpu_emb) {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+                w.d_tok_ids, host_token_ids, static_cast<size_t>(B_exec) * sizeof(int32_t),
                 cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
-            h_tok_busy = true;
+            if (stage_pipeline) {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(stage_input_bank->h2d_done.get(), w.stream));
+                if (!stage_pipeline_host_bank_state.mark_submitted(stage_input_bank_index)) {
+                    throw std::logic_error("stage pipeline host bank submitted twice");
+                }
+            } else {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+                h_tok_busy = true;
+            }
         } else if (!stage_pipeline) {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.res, h_emb.get(), static_cast<size_t>(B_exec) * static_cast<size_t>(H) * sizeof(float),
+                w.res, host_embeddings, static_cast<size_t>(B_exec) * static_cast<size_t>(H) * sizeof(float),
                 cudaMemcpyHostToDevice, w.stream));
             GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
             h_emb_busy = true;
             h_emb_busy_dev = 0;
+        } else {
+            // Slot IDs/positions are already being consumed by the device; the
+            // embedding payloads are copied per microbatch and extend this fence.
+            GLIMMER_CUDA_CHECK(cudaEventRecord(stage_input_bank->h2d_done.get(), w.stream));
+            if (!stage_pipeline_host_bank_state.mark_submitted(stage_input_bank_index)) {
+                throw std::logic_error("stage pipeline host bank submitted twice");
+            }
         }
 
         // 2. Execute bucketed CUDA graph (or eager if CPU FFN split / profiling active).
@@ -8484,6 +8573,9 @@ struct GlimmerEngine::Impl {
                 }
                 for (int mb = 0; mb < stage_plan.microbatch_count; ++mb) {
                     const int row0 = mb * stage_plan.microbatch_rows;
+                    std::fprintf(stderr,
+                                 "[glimmer] stage-pipeline microbatch-enqueue mb=%d/%d bank=%d\\n",
+                                 mb, stage_plan.microbatch_count, stage_input_bank_index);
                     GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                     GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(
                         w.stream, ev_stage_copy_done[0].get(), 0));
@@ -8495,19 +8587,33 @@ struct GlimmerEngine::Impl {
                         const size_t emb_bytes = static_cast<size_t>(stage_plan.microbatch_rows) *
                                                  static_cast<size_t>(H) * sizeof(float);
                         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                            w.res, h_emb.get() + emb_off, emb_bytes,
+                            w.res, host_embeddings + emb_off, emb_bytes,
                             cudaMemcpyHostToDevice, w.stream));
-                        if (mb == stage_plan.microbatch_count - 1) {
-                            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
-                            h_emb_busy = true;
-                            h_emb_busy_dev = 0;
-                        }
+                        GLIMMER_CUDA_CHECK(cudaEventRecord(stage_input_bank->h2d_done.get(), w.stream));
                     }
                     forward_paged_body(
                         stage_plan.microbatch_rows,
                         w.d_slot_ids + row0, w.d_slot_pos + row0,
                         lm, false, /*is_batched_decode=*/true, row0,
                         /*use_stage_pipeline=*/true);
+                    if (mb + 1 < stage_plan.microbatch_count) {
+                        int pending_handoffs = 0;
+                        for (int edge = 0; edge < 3; ++edge) {
+                            GLIMMER_CUDA_CHECK(cudaSetDevice(edge + 1));
+                            const cudaError_t q = cudaEventQuery(ev_stage_copy_done[edge].get());
+                            if (q == cudaErrorNotReady) {
+                                ++pending_handoffs;
+                                (void)cudaGetLastError();
+                            } else if (q != cudaSuccess) {
+                                GLIMMER_CUDA_CHECK(q);
+                            }
+                        }
+                        if (pending_handoffs > 0) {
+                            std::fprintf(stderr,
+                                         "[glimmer] stage-pipeline overlap previous_mb=%d next_mb=%d pending_handoffs=%d/3\\n",
+                                         mb, mb + 1, pending_handoffs);
+                        }
+                    }
                 }
                 return;
             }
