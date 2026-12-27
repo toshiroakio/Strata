@@ -592,12 +592,33 @@ void test_shared_kv_payload_archive_roundtrip() {
           restored.records[1].bytes == swa.bytes,
           "per-slot SWA ring payload identity and bytes round-trip");
 
-    std::vector<uint8_t> corrupted = encoded;
-    if (corrupted.size() > 80) corrupted[80] ^= 0x01u;
+    std::vector<uint8_t> bad_archive_checksum = encoded;
+    if (!bad_archive_checksum.empty()) bad_archive_checksum.back() ^= 0x01u;
     KvPayloadArchive unchanged;
     unchanged.model_fingerprint = 7;
-    CHECK(!decode_kv_payload_archive(corrupted.data(), corrupted.size(), unchanged, err),
-          "payload corruption is rejected");
+    CHECK(!decode_kv_payload_archive(
+              bad_archive_checksum.data(), bad_archive_checksum.size(), unchanged, err),
+          "outer archive checksum corruption is rejected");
+
+    // Flip the first payload byte, then recompute the archive checksum. The
+    // envelope is now valid, so rejection specifically exercises the record checksum.
+    std::vector<uint8_t> bad_record_checksum = encoded;
+    constexpr size_t kFirstPayloadOffset = 8 + 4 + 8 + 8 + 8 + 24 + 8 + 8;
+    CHECK(bad_record_checksum.size() > kFirstPayloadOffset,
+          "encoded archive contains a first payload byte");
+    if (bad_record_checksum.size() > kFirstPayloadOffset + 8) {
+        bad_record_checksum[kFirstPayloadOffset] ^= 0x01u;
+        const size_t checksum_offset = bad_record_checksum.size() - 8;
+        const uint64_t repaired_archive_checksum =
+            detail::fnv1a64(bad_record_checksum.data(), checksum_offset);
+        for (int i = 0; i < 8; ++i) {
+            bad_record_checksum[checksum_offset + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((repaired_archive_checksum >> (8 * i)) & 0xffu);
+        }
+        CHECK(!decode_kv_payload_archive(
+                  bad_record_checksum.data(), bad_record_checksum.size(), unchanged, err),
+              "per-record payload checksum corruption is rejected after outer checksum repair");
+    }
     CHECK(unchanged.model_fingerprint == 7 && unchanged.records.empty(),
           "failed payload decode leaves the destination archive unchanged");
 
