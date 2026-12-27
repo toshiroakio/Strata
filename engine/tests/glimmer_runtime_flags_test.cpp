@@ -1,6 +1,7 @@
 #undef NDEBUG
 
 #include "glimmer_runtime_flags.hpp"
+#include "glimmer_stage_pipeline.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -27,6 +28,7 @@ using strata::glimmer::parse_env_tristate;
 using strata::glimmer::parse_spec_mode;
 using strata::glimmer::parse_tc16_bm;
 using strata::glimmer::parse_tiles70_warps;
+using strata::glimmer::make_stage_pipeline_plan;
 
 // Compile-time checks prove pure-host constexpr friendliness.
 static_assert(parse_env_bool("true", false));
@@ -185,6 +187,7 @@ void test_defaults() {
     assert(!f.sm86_int8_prefill);
     assert(!f.batch_sync_consolidate);
     assert(!f.volta_paged_splitk);
+    assert(!f.stage_pipeline);
     assert(!f.vision_gpu_fast);
     assert(!f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Off);
@@ -229,6 +232,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_SM86_INT8_PREFILL", "1"},
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
+        {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
         {"GLIMMER_PACK_Q4K", "false"},
@@ -270,6 +274,7 @@ void test_all_env_vars_parsed() {
     assert(f.sm86_int8_prefill);
     assert(f.batch_sync_consolidate);
     assert(f.volta_paged_splitk);
+    assert(f.stage_pipeline);
     assert(f.vision_gpu_fast);
     assert(f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Resident);
@@ -293,6 +298,7 @@ void test_bad_bool_words_and_vision_modes() {
         {"NCXV_THREADS", "0"},
         {"GLIMMER_VISION_GPU_FAST", "false"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "false"},
+        {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "false"},
         {"GLIMMER_VISION_GPU_RESIDENT", "true"},
         {"GLIMMER_DRAFT_DEVICE", "0"},
     };
@@ -433,6 +439,18 @@ void test_sm86_tristate_and_int8_prefill() {
     assert(!fb.sm86_int8_prefill);
 }
 
+void test_stage_pipeline_plan() {
+    const auto on = make_stage_pipeline_plan(true, true, 4, 8);
+    assert(on.enabled && on.microbatch_rows == 4 && on.microbatch_count == 2);
+    const auto wider = make_stage_pipeline_plan(true, true, 4, 32);
+    assert(wider.enabled && wider.microbatch_rows == 4 && wider.microbatch_count == 8);
+    assert(!make_stage_pipeline_plan(false, true, 4, 8).enabled);
+    assert(!make_stage_pipeline_plan(true, false, 4, 8).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 3, 8).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 4, 4).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 4, 10).enabled);
+}
+
 void test_from_process_env_smoke() {
     const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_process_env();
     assert(f.kv_splits_t1 >= 1 && f.kv_splits_t1 <= GlimmerRuntimeFlags::kMaxKvSplits);
@@ -449,6 +467,7 @@ int main() {
     test_all_env_vars_parsed();
     test_bad_bool_words_and_vision_modes();
     test_normalize_clamping();
+    test_stage_pipeline_plan();
     test_legacy_presence_flags();
     test_prefill_mxfp8_tristate();
     test_sm86_tristate_and_int8_prefill();
