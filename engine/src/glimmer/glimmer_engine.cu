@@ -1833,11 +1833,19 @@ struct GlimmerEngine::Impl {
           prof_ops(opts.profile_ops || flags.profile_ops),
           prof_rounds(opts.profile_rounds || flags.profile) {
 
-        if (opts.gpus != 1 && opts.gpus != 2) {
-            throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
+        // Keep multi-GPU batching opt-in until the distributed path passes the
+        // dedicated 4xV100 admission/decode acceptance run. This permits lab
+        // validation without changing the production default or removing the guard.
+        const bool experimental_multi_gpu_batch =
+            parse_env_bool(std::getenv("GLIMMER_EXPERIMENTAL_MULTI_GPU_BATCH"), false);
+        if (opts.gpus < 1 || opts.gpus > (experimental_multi_gpu_batch ? 4 : 2)) {
+            throw std::runtime_error(experimental_multi_gpu_batch
+                ? "strata-glimmer supports --gpus 1..4"
+                : "strata-glimmer supports --gpus 1 or 2 (set GLIMMER_EXPERIMENTAL_MULTI_GPU_BATCH=1 for 3..4)");
         }
-        if (parallel_slots > 1 && opts.gpus > 1) {
-            throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
+        if (parallel_slots > 1 && opts.gpus > 1 && !experimental_multi_gpu_batch) {
+            throw std::runtime_error(
+                "Multi-request multi-GPU batching is experimental; set GLIMMER_EXPERIMENTAL_MULTI_GPU_BATCH=1 to opt in");
         }
         // Match T=1 and T=16 Global KV split count (32) on <= 32K contexts for tighter greedy parity.
         kv_splits_t1 = flags.has_kv_splits_t1
