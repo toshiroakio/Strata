@@ -532,23 +532,11 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     if (req.kv_override != GlimmerKvFormat::Auto) {
         plan.global_kv_format = req.kv_override;
     } else {
-        const uint64_t full_need_fp16 =
-            fixed_vram + sum_ffn + estimate_global_kv_bytes(plan.ctx, plan.parallel, GlimmerKvFormat::Fp16);
-        const uint64_t full_need_q80 =
-            fixed_vram + sum_ffn + estimate_global_kv_bytes(plan.ctx, plan.parallel, GlimmerKvFormat::Q8_0);
-        const bool fp16_fits_with_headroom =
-            (plan.parallel < 8) && (total_usable_vram >= full_need_fp16 + 4ull * kGiB);
-        const bool tight_or_long = (plan.ctx >= 131072) || (plan.parallel >= 8) ||
-                                   (total_usable_vram < full_need_q80);
-        if (fp16_fits_with_headroom || (!tight_or_long && total_usable_vram >= full_need_fp16)) {
-            plan.global_kv_format = GlimmerKvFormat::Fp16;
-        } else if (!tight_or_long && total_usable_vram >= full_need_q80) {
-            plan.global_kv_format = GlimmerKvFormat::Q8_0;
-        } else if (plan.tuning.supports_native_nvfp4_kv) {
-            plan.global_kv_format = GlimmerKvFormat::Nvfp4; // Meta QAD-native on Blackwell
-        } else {
-            plan.global_kv_format = GlimmerKvFormat::Q4_1;
-        }
+        // Quality-first default: keep global KV at Q8_0, including long-context
+        // and high-concurrency workloads. More aggressive formats (Q4_1/NVFP4)
+        // require an explicit override; FP16 is also opt-in to keep the default
+        // memory/quality trade-off predictable across GPU architectures.
+        plan.global_kv_format = GlimmerKvFormat::Q8_0;
     }
     plan.global_kv_total_bytes = estimate_global_kv_bytes(plan.ctx, plan.parallel, plan.global_kv_format);
 
