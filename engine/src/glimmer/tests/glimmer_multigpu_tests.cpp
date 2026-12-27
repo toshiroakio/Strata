@@ -467,8 +467,8 @@ void test_four_v100_8x1m_real_gguf_budget() {
     CHECK(target_file_bytes - tensor_payload_upper_bound < 16ull * kMiB,
           "target GGUF tensor estimate must reconcile to file size within metadata/alignment");
 
-    CHECK(glimmer_batch_prefill_chunk(8) == 256);
-    CHECK(glimmer_batch_prefill_chunk(16) == 64);
+    CHECK(glimmer_batch_prefill_chunk(8) == 256, "8-slot batch prefill chunk is 256");
+    CHECK(glimmer_batch_prefill_chunk(16) == 64, "16-slot batch prefill chunk is 64");
 
     GlimmerPlacementRequest req{};
     req.n_gpus = 4;
