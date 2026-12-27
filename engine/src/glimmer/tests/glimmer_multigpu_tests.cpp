@@ -159,7 +159,7 @@ void test_validation_n_layers() {
     CHECK(has_substring(err, "invalid layer byte vector"), "size mismatch error message");
     CHECK(!plan_glimmer_multi_gpu_partition(2, three, usable, fixed, 1, out, err),
           "size mismatch (2 layers, 3 values) must be refused");
-    std::printf("[PASS] test_validation_n_layers\n");
+
 }
 
 void test_validation_n_gpus() {
@@ -180,7 +180,7 @@ void test_validation_n_gpus() {
     CHECK(!plan_glimmer_multi_gpu_partition(2, two, usable, fixed, 3, out, err),
           "n_gpus > n_layers must be refused");
     CHECK(has_substring(err, "requested GPU count"), "n_gpus>n_layers error message");
-    std::printf("[PASS] test_validation_n_gpus\n");
+
 }
 
 void test_refusal_no_vram() {
@@ -204,7 +204,7 @@ void test_refusal_no_vram() {
               "total layers > single-card usable must be refused");
         CHECK(has_substring(err, "no contiguous layer partition fits"), "single-card overflow error");
     }
-    std::printf("[PASS] test_refusal_no_vram\n");
+
 }
 
 void test_refusal_fixed_ge_usable() {
@@ -236,7 +236,7 @@ void test_refusal_fixed_ge_usable() {
               "usable == 0 must be refused");
         CHECK(has_substring(err, "no usable VRAM"), "usable==0 error");
     }
-    std::printf("[PASS] test_refusal_fixed_ge_usable\n");
+
 }
 
 void test_overflow_guard() {
@@ -249,7 +249,7 @@ void test_overflow_guard() {
     CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 1, out, err),
           "layer byte total overflow must be refused");
     CHECK(has_substring(err, "layer byte total overflow"), "overflow error message");
-    std::printf("[PASS] test_overflow_guard\n");
+
 }
 
 void test_single_gpu() {
@@ -287,7 +287,7 @@ void test_single_gpu() {
         CHECK(!plan_glimmer_multi_gpu_partition(3, layers, usable, fixed, 1, out, err),
               "single GPU insufficient VRAM must be refused");
     }
-    std::printf("[PASS] test_single_gpu\n");
+
 }
 
 void test_uniform_layers_balanced() {
@@ -310,7 +310,7 @@ void test_uniform_layers_balanced() {
     double bf = 0.0;
     CHECK(brute_force_minimax(8, layers, usable, fixed, 4, bf), "brute force feasible (uniform)");
     CHECK(std::fabs(bf - out.max_utilization) <= 1e-9, "brute force matches solver (uniform)");
-    std::printf("[PASS] test_uniform_layers_balanced\n");
+
 }
 
 void test_one_huge_layer() {
@@ -341,7 +341,7 @@ void test_one_huge_layer() {
               "huge layer bigger than every card must be refused");
         CHECK(has_substring(err, "no contiguous layer partition fits"), "huge-layer refusal error");
     }
-    std::printf("[PASS] test_one_huge_layer\n");
+
 }
 
 void test_small_card_tight_and_refusal() {
@@ -370,7 +370,7 @@ void test_small_card_tight_and_refusal() {
               "small card below one layer must be refused");
         CHECK(has_substring(err, "no contiguous layer partition fits"), "small-card refusal error");
     }
-    std::printf("[PASS] test_small_card_tight_and_refusal\n");
+
 }
 
 void test_n_gpus_equals_n_layers() {
@@ -388,7 +388,7 @@ void test_n_gpus_equals_n_layers() {
           "each device holds its own layer");
     CHECK(std::fabs(out.max_utilization - 0.3) <= 1e-9, "max util == largest layer / usable");
     check_partition_consistency(3, layers, usable, fixed, out, 1e-9);
-    std::printf("[PASS] test_n_gpus_equals_n_layers\n");
+
 }
 
 void test_fixed_bytes_tail_overhead() {
@@ -419,7 +419,7 @@ void test_fixed_bytes_tail_overhead() {
         CHECK(std::fabs(bf - 0.6) <= 1e-9, "brute force confirms tail-overhead optimum 0.6");
         check_partition_consistency(4, layers, usable, fixed, out, 1e-9);
     }
-    std::printf("[PASS] test_fixed_bytes_tail_overhead\n");
+
 }
 
 // Systematic sweep: many small deterministic cases, comparing the solver's
@@ -489,6 +489,23 @@ void test_four_v100_8x1m_real_gguf_budget() {
     for (int d = 0; d < 4; ++d) req.vram_bytes[d] = 32ull * kGiB;
 
     const GlimmerPlacementPlan plan = plan_glimmer_placement(req);
+    std::fprintf(stderr,
+                 "[DIAG] 4-GPU placement: draft_device=%d n_gpus=%d valid=%d "
+                 "max_util=%.9Lf note=%s\\n",
+                 plan.draft_device, plan.n_gpus, plan.multi_gpu_partition_valid ? 1 : 0,
+                 static_cast<long double>(plan.multi_gpu_partition.max_utilization),
+                 plan.note.c_str());
+    for (int d = 0; d < req.n_gpus; ++d) {
+        std::fprintf(stderr,
+                     "[DIAG] GPU%d usable=%llu boundary=[%d,%d) layer_bytes=%llu "
+                     "util=%.9f\\n",
+                     d,
+                     static_cast<unsigned long long>(plan.usable_vram_bytes[d]),
+                     plan.multi_gpu_partition.boundaries[static_cast<size_t>(d)],
+                     plan.multi_gpu_partition.boundaries[static_cast<size_t>(d + 1)],
+                     static_cast<unsigned long long>(plan.multi_gpu_partition.layer_bytes[static_cast<size_t>(d)]),
+                     plan.multi_gpu_partition.utilization[static_cast<size_t>(d)]);
+    }
     CHECK(plan.n_gpus == 4, "real-GGUF plan retains four V100 devices");
     CHECK(plan.ctx == 1000000 && plan.parallel == 8, "real-GGUF plan retains 8x1m");
     CHECK(plan.global_kv_format == GlimmerKvFormat::Q8_0,
@@ -537,7 +554,7 @@ void test_four_v100_8x1m_real_gguf_budget() {
           "FP16 override matches estimate_global_kv_bytes");
     CHECK(!fp16_plan.multi_gpu_partition_valid,
           "FP16 8x1m is refused because no four-card contiguous partition fits");
-    std::printf("[PASS] test_four_v100_8x1m_real_gguf_budget\n");
+
 }
 
 
@@ -578,25 +595,35 @@ void test_minimax_vs_bruteforce_sweep() {
     }
     CHECK(solved > 0, "sweep must exercise some feasible cases");
     CHECK(refused > 0, "sweep must exercise some refused cases");
-    std::printf("[PASS] test_minimax_vs_bruteforce_sweep (%d solved, %d refused)\n", solved, refused);
+
 }
 
 } // namespace
 
+void run_test(const char* name, void (*test_fn)()) {
+    const int failures_before = g_fails;
+    test_fn();
+    if (g_fails == failures_before) {
+        std::printf("[PASS] %s\\n", name);
+    } else {
+        std::printf("[FAIL] %s (%d failure(s))\\n", name, g_fails - failures_before);
+    }
+}
+
 int main() {
-    test_validation_n_layers();
-    test_validation_n_gpus();
-    test_refusal_no_vram();
-    test_refusal_fixed_ge_usable();
-    test_overflow_guard();
-    test_single_gpu();
-    test_uniform_layers_balanced();
-    test_one_huge_layer();
-    test_small_card_tight_and_refusal();
-    test_n_gpus_equals_n_layers();
-    test_fixed_bytes_tail_overhead();
-    test_minimax_vs_bruteforce_sweep();
-    test_four_v100_8x1m_real_gguf_budget();
+    run_test("test_validation_n_layers", test_validation_n_layers);
+    run_test("test_validation_n_gpus", test_validation_n_gpus);
+    run_test("test_refusal_no_vram", test_refusal_no_vram);
+    run_test("test_refusal_fixed_ge_usable", test_refusal_fixed_ge_usable);
+    run_test("test_overflow_guard", test_overflow_guard);
+    run_test("test_single_gpu", test_single_gpu);
+    run_test("test_uniform_layers_balanced", test_uniform_layers_balanced);
+    run_test("test_one_huge_layer", test_one_huge_layer);
+    run_test("test_small_card_tight_and_refusal", test_small_card_tight_and_refusal);
+    run_test("test_n_gpus_equals_n_layers", test_n_gpus_equals_n_layers);
+    run_test("test_fixed_bytes_tail_overhead", test_fixed_bytes_tail_overhead);
+    run_test("test_minimax_vs_bruteforce_sweep", test_minimax_vs_bruteforce_sweep);
+    run_test("test_four_v100_8x1m_real_gguf_budget", test_four_v100_8x1m_real_gguf_budget);
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
         return 1;
