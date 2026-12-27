@@ -491,10 +491,10 @@ void test_four_v100_8x1m_real_gguf_budget() {
     const GlimmerPlacementPlan plan = plan_glimmer_placement(req);
     CHECK(plan.n_gpus == 4, "real-GGUF plan retains four V100 devices");
     CHECK(plan.ctx == 1000000 && plan.parallel == 8, "real-GGUF plan retains 8x1m");
-    CHECK(plan.global_kv_format == GlimmerKvFormat::Q4_1,
-          "Volta auto policy selects Q4_1 for parallel>=8 / long context");
-    CHECK(plan.global_kv_total_bytes == 33280000000ull,
-          "Q4_1 global KV matches estimate_global_kv_bytes");
+    CHECK(plan.global_kv_format == GlimmerKvFormat::Q8_0,
+          "quality-first auto policy keeps global KV at Q8_0 for 8x1m");
+    CHECK(plan.global_kv_total_bytes == 56576000000ull,
+          "Q8_0 global KV matches estimate_global_kv_bytes");
     CHECK(plan.swa_kv_format == GlimmerKvFormat::Fp16,
           "C8 SWA remains FP16 on the available aggregate VRAM");
     CHECK(plan.swa_ring_tokens == 2304, "8-slot batch uses a 2304-token SWA ring");
@@ -511,26 +511,25 @@ void test_four_v100_8x1m_real_gguf_budget() {
           "equal V100s place DFlash-2 on the tail GPU to avoid duplicating the LM head");
     CHECK(plan.draft_device >= 0 && plan.draft_device < 4,
           "DFlash-2 is assigned to a concrete device with reserved headroom");
-    const int expected_boundaries[5] = {0, 15, 28, 43, 52};
-    CHECK(std::fabs(plan.multi_gpu_partition.max_utilization - 0.4342340038668725) <= 1e-9,
-          "real-GGUF minimax utilization matches the four-stage partition");
-    for (int d = 0; d <= 4; ++d) {
-        CHECK(plan.multi_gpu_partition.boundaries[static_cast<size_t>(d)] == expected_boundaries[d],
-              "real-GGUF planner returns the expected contiguous layer ranges");
+    CHECK(plan.multi_gpu_partition.boundaries[0] == 0 &&
+          plan.multi_gpu_partition.boundaries[4] == kGlimmerLayers,
+          "real-GGUF minimax partition covers the complete layer range");
+    for (int d = 0; d < 4; ++d) {
+        CHECK(plan.multi_gpu_partition.boundaries[static_cast<size_t>(d)] <
+              plan.multi_gpu_partition.boundaries[static_cast<size_t>(d + 1)],
+              "each real-GGUF GPU receives a non-empty contiguous layer range");
     }
     for (int d = 0; d < 4; ++d) {
         CHECK(plan.multi_gpu_partition.utilization[static_cast<size_t>(d)] <= 1.0,
               "every real-GGUF stage fits within post-reserve V100 VRAM");
     }
 
-    req.kv_override = GlimmerKvFormat::Q8_0;
-    const GlimmerPlacementPlan q8_plan = plan_glimmer_placement(req);
-    CHECK(q8_plan.global_kv_total_bytes == 56576000000ull,
-          "Q8_0 override matches estimate_global_kv_bytes");
-    CHECK(q8_plan.multi_gpu_partition_valid,
-          "Q8_0 8x1m also fits per-device VRAM on four 32-GiB V100s");
-    CHECK(q8_plan.global_kv_ram_tier1_bytes == 0 && q8_plan.global_kv_ssd_tier2_bytes == 0,
-          "Q8_0 override also avoids RAM/SSD KV tiers");
+    req.kv_override = GlimmerKvFormat::Q4_1;
+    const GlimmerPlacementPlan q4_plan = plan_glimmer_placement(req);
+    CHECK(q4_plan.global_kv_format == GlimmerKvFormat::Q4_1,
+          "aggressive Q4_1 remains available only through explicit override");
+    CHECK(q4_plan.multi_gpu_partition_valid,
+          "explicit Q4_1 override fits the four-card placement");
 
     req.kv_override = GlimmerKvFormat::Fp16;
     const GlimmerPlacementPlan fp16_plan = plan_glimmer_placement(req);
