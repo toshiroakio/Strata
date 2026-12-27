@@ -51,6 +51,19 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+
+namespace stage_pipeline_test_kernels {
+
+__global__ void seed(uint32_t* value, uint32_t seed_value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *value = seed_value;
+}
+
+__global__ void increment(uint32_t* value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *value += 1u;
+}
+
+} // namespace stage_pipeline_test_kernels
+
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -4421,18 +4434,6 @@ static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
     }
     std::printf("[PASS] test_kvq_tc_split_s1_parity (Q5_0/Q4_0 linear+pow2+compact SWA rings)\n");
 }
-
-namespace stage_pipeline_test_kernels {
-
-__global__ void seed(uint32_t* value, uint32_t seed_value) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) *value = seed_value;
-}
-
-__global__ void increment(uint32_t* value) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) *value += 1u;
-}
-
-} // namespace stage_pipeline_test_kernels
 
 static void test_stage_pipeline_p2p_event_order() {
     int device_count = 0;
