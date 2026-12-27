@@ -324,7 +324,24 @@ struct HostMappedBuf {
             }
         }
         // Safe pageable RAM fallback + zero-copy mapping (respects Windows WDDM pin ceiling & Linux cgroup).
-        pageable_backing.resize(nbytes + 4096u);
+        constexpr size_t kPageAlignmentSlack = 4096u;
+        if (nbytes > pageable_backing.max_size() - kPageAlignmentSlack) {
+            std::fprintf(stderr,
+                         "[glimmer] HostMappedBuf backing request exceeds vector max_size: "
+                         "device=%d request_bytes=%zu pin_remaining=%zu\\n",
+                         dev, nbytes, pin_remaining);
+            throw std::length_error("HostMappedBuf pageable backing size overflow");
+        }
+        const size_t backing_bytes = nbytes + kPageAlignmentSlack;
+        try {
+            pageable_backing.resize(backing_bytes);
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr,
+                         "[glimmer] HostMappedBuf pageable backing allocation failed: "
+                         "device=%d request_bytes=%zu backing_bytes=%zu pin_remaining=%zu\\n",
+                         dev, nbytes, backing_bytes, pin_remaining);
+            throw;
+        }
         const uintptr_t raw = reinterpret_cast<uintptr_t>(pageable_backing.data());
         const uintptr_t aligned = (raw + 4095u) & ~uintptr_t{4095u};
         void* hp = reinterpret_cast<void*>(aligned);
