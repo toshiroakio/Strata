@@ -439,7 +439,8 @@ void test_distributed_paged_kv_layout() {
           "global layer indices skip SWA layers without gaps");
     CHECK(layout.global_owner == std::vector<int>({0, 0, 1, 2, 3, 3, 3}),
           "global physical page rows are assigned to their layer owner");
-    CHECK(layout.local_global_count == std::array<int, 4>({2, 1, 1, 3}),
+    const std::array<int, 4> expected_counts{{2, 1, 1, 3}};
+    CHECK(layout.local_global_count == expected_counts,
           "per-device global layer counts match owner mapping");
     CHECK(layout.max_local_global_count == 3,
           "max per-device global layer count is computed");
