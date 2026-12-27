@@ -853,6 +853,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         const int tail_dev = n_gpus - 1;
         const int draft_candidates = plan.draft_enabled ? n_gpus : 1;
         long double best_util = std::numeric_limits<long double>::infinity();
+        bool selected_tail_draft = false;
         std::string placement_error;
         plan.multi_gpu_partition_valid = false;
         for (int candidate = 0; candidate < draft_candidates; ++candidate) {
@@ -875,11 +876,18 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                 continue;
             }
             const long double util = static_cast<long double>(candidate_partition.max_utilization);
-            if (!plan.multi_gpu_partition_valid || util < best_util) {
+            const bool candidate_is_tail = plan.draft_enabled && candidate == tail_dev;
+            // Avoid duplicating the target LM head whenever the tail placement fits.
+            // Minimax utilization is only the tie-break/fallback objective among
+            // non-tail candidates when the preferred tail placement is infeasible.
+            if (!plan.multi_gpu_partition_valid ||
+                (candidate_is_tail && !selected_tail_draft) ||
+                (!selected_tail_draft && !candidate_is_tail && util < best_util)) {
                 plan.multi_gpu_partition_valid = true;
                 best_util = util;
                 plan.multi_gpu_partition = candidate_partition;
                 plan.draft_device = plan.draft_enabled ? candidate : tail_dev;
+                selected_tail_draft = candidate_is_tail;
             }
         }
         if (!plan.multi_gpu_partition_valid) {
