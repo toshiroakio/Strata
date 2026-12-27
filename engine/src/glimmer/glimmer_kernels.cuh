@@ -8104,8 +8104,6 @@ __global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_splitk(
     const int* __restrict__ d_page_tables, int max_pages_per_slot, int page_size,
     int n_head, int n_kv, int head_dim, int sw_win, int swa_cap, float scale, int num_splits) {
     constexpr int kWarps = 8, kWidth = 128;
-    constexpr float kLog2e = 1.4426950408889634074f;
-    constexpr float kLn2 = 0.6931471805599453094f;
     const int h = static_cast<int>(blockIdx.x), b = static_cast<int>(blockIdx.y);
     const int sp = static_cast<int>(blockIdx.z), tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
@@ -8127,8 +8125,7 @@ __global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_splitk(
     const int kvh = h / (n_head / n_kv);
     const size_t qoff = rh * static_cast<size_t>(head_dim);
     const float4 qv = *reinterpret_cast<const float4*>(q + qoff + 4 * lane);
-    const float q0 = qv.x * scale * kLog2e, q1 = qv.y * scale * kLog2e;
-    const float q2 = qv.z * scale * kLog2e, q3 = qv.w * scale * kLog2e;
+    const float q0 = qv.x, q1 = qv.y, q2 = qv.z, q3 = qv.w;
     const int* slot_pt = IS_SWA ? nullptr : d_page_tables + static_cast<size_t>(slot) * max_pages_per_slot;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float m = -INFINITY, l = 0.0f;
@@ -8147,10 +8144,10 @@ __global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_splitk(
         }
         float4 kf, vf;
         kv_load_vec4<FMT>(cache_k, cache_v, phys_tok, kvh, n_kv, head_dim, lane, kf, vf);
-        const float score = lane_sum(fmaf(q0, kf.x, fmaf(q1, kf.y, fmaf(q2, kf.z, q3 * kf.w))));
+        const float score = lane_sum(fmaf(q0, kf.x, fmaf(q1, kf.y, fmaf(q2, kf.z, q3 * kf.w)))) * scale;
         const float nm = fmaxf(m, score);
-        const float corr = (m > -INFINITY) ? exp2f(m - nm) : 0.0f;
-        const float ex = exp2f(score - nm);
+        const float corr = (m > -INFINITY) ? expf(m - nm) : 0.0f;
+        const float ex = expf(score - nm);
         l = l * corr + ex; m = nm;
         a0 = fmaf(a0, corr, ex * vf.x); a1 = fmaf(a1, corr, ex * vf.y);
         a2 = fmaf(a2, corr, ex * vf.z); a3 = fmaf(a3, corr, ex * vf.w);
@@ -8168,14 +8165,14 @@ __global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_splitk(
         float denom = 0.0f;
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) {
-            sw[w] = (sm[w] > -INFINITY && sl[w] > 0.0f) ? exp2f(sm[w] - mx) : 0.0f;
+            sw[w] = (sm[w] > -INFINITY && sl[w] > 0.0f) ? expf(sm[w] - mx) : 0.0f;
             denom = fmaf(sl[w], sw[w], denom);
         }
         smax = mx; sdenom = denom;
     }
     __syncthreads();
     if (tid == 0) {
-        part_m[ml_off] = (smax > -INFINITY && sdenom > 0.0f) ? smax * kLn2 : -INFINITY;
+        part_m[ml_off] = (smax > -INFINITY && sdenom > 0.0f) ? smax : -INFINITY;
         part_l[ml_off] = sdenom;
     }
     if (tid < head_dim) {
