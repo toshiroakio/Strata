@@ -1514,7 +1514,7 @@ struct GlimmerEngine::Impl {
     PinnedBuf<int32_t> h_tok_ids;
     bool h_tok_busy = false;
 
-    // Storage for four ordered GPU stages; multi-GPU execution remains gated until handoffs are implemented.
+    // Four ordered GPU stages; multi-GPU batching stays behind the explicit lab opt-in.
     DeviceWorkspace ws[4];
     PinnedBuf<float> h_emb;
     PinnedBuf<float> h_batch_logits;
