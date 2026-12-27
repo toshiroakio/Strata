@@ -8451,7 +8451,7 @@ inline bool launch_gqa_paged_batched_decode_volta_splitk(
     if (!is_swa && d_page_tables == nullptr) return false;
     bool launched = false;
 #define GLIMMER_LAUNCH_PAGED_V70(FMT, SWA) \
-    detail::dispatch_paged_batched_decode_splitk<KvCacheFmt::FMT, SWA>( \
+    dispatch_paged_batched_decode_splitk<KvCacheFmt::FMT, SWA>( \
         q, cache_k, cache_v, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, \
         max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, splits, stream)
     switch (fmt) {
