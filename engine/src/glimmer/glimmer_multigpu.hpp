@@ -169,4 +169,64 @@ inline bool plan_glimmer_multi_gpu_partition(
     return true;
 }
 
+// Validated ownership map for distributed paged global-KV storage. Global page
+// IDs are shared across devices, but each global layer's K/V bytes live only on
+// the device that owns that layer. The same mapping is consumed by allocator
+// sizing, per-device materialization, and host-side tests.
+struct GlimmerPagedKvLayout {
+    int n_gpus = 0;
+    int n_layers = 0;
+    int n_global_layers = 0;
+    std::vector<int> global_layer_idx; // [n_layers] -> global index or -1 for SWA
+    std::vector<int> global_owner;     // [n_global_layers] -> owning device
+    std::array<int, kGlimmerMaxMultiGpu> local_global_count{};
+    int max_local_global_count = 0;
+};
+
+inline bool build_glimmer_paged_kv_layout(
+    const std::vector<int>& layer_devices,
+    const std::vector<uint8_t>& is_global_layer,
+    int n_gpus,
+    GlimmerPagedKvLayout& out,
+    std::string& err) {
+    out = GlimmerPagedKvLayout{};
+    err.clear();
+    if (n_gpus < 1 || n_gpus > kGlimmerMaxMultiGpu ||
+        layer_devices.empty() || layer_devices.size() != is_global_layer.size() ||
+        layer_devices.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        err = "glimmer paged KV layout: invalid GPU count or layer vectors";
+        return false;
+    }
+
+    out.n_gpus = n_gpus;
+    out.n_layers = static_cast<int>(layer_devices.size());
+    out.global_layer_idx.assign(layer_devices.size(), -1);
+    std::array<bool, kGlimmerMaxMultiGpu> seen_device{};
+    int previous_device = -1;
+    for (int l = 0; l < out.n_layers; ++l) {
+        const int dev = layer_devices[static_cast<size_t>(l)];
+        if (dev < 0 || dev >= n_gpus || dev < previous_device) {
+            err = "glimmer paged KV layout: layer owners must be valid and monotonically ordered";
+            return false;
+        }
+        previous_device = dev;
+        seen_device[static_cast<size_t>(dev)] = true;
+        if (is_global_layer[static_cast<size_t>(l)] != 0) {
+            out.global_layer_idx[static_cast<size_t>(l)] = out.n_global_layers++;
+            out.global_owner.push_back(dev);
+            ++out.local_global_count[static_cast<size_t>(dev)];
+        }
+    }
+    for (int dev = 0; dev < n_gpus; ++dev) {
+        if (!seen_device[static_cast<size_t>(dev)]) {
+            err = "glimmer paged KV layout: every active GPU must own at least one layer";
+            out = GlimmerPagedKvLayout{};
+            return false;
+        }
+        out.max_local_global_count = std::max(
+            out.max_local_global_count, out.local_global_count[static_cast<size_t>(dev)]);
+    }
+    return true;
+}
+
 } // namespace strata::glimmer
