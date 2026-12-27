@@ -2,6 +2,7 @@
 
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_stage_pipeline.hpp"
+#include "glimmer_dflash_batch_state.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -440,6 +441,94 @@ void test_sm86_tristate_and_int8_prefill() {
     assert(!fb.sm86_int8_prefill);
 }
 
+void test_dflash_batch_ring_layout() {
+    using namespace strata::glimmer;
+    DFlashBatchRingLayout layout;
+    std::string err;
+    assert(layout.init(8, 5, 2080, 8, 128, err));
+    assert(layout.total_bytes == 8ull * 5ull * 2ull * 2080ull * 8ull * 128ull * sizeof(uint16_t));
+    uint64_t k0 = 0, v0 = 0, k1 = 0, last = 0;
+    assert(layout.element_offset(0, 0, 0, false, k0));
+    assert(layout.element_offset(0, 0, 0, true, v0));
+    assert(layout.element_offset(1, 0, 0, false, k1));
+    assert(layout.element_offset(7, 4, 2079, true, last));
+    assert(k0 != v0 && k0 != k1 && last < layout.total_elements);
+    uint64_t off = 0, bytes = 0;
+    assert(layout.byte_range(7, 4, 2048, 32, true, off, bytes));
+    assert(bytes == 32ull * 8ull * 128ull * sizeof(uint16_t));
+    assert(!layout.byte_range(7, 4, 2048, 64, true, off, bytes));
+    assert(!layout.element_offset(8, 0, 0, false, off));
+    DFlashBatchRingLayout invalid;
+    assert(!invalid.init(8, 5, std::numeric_limits<uint64_t>::max(), 8, 128, err));
+}
+
+void test_dflash_batch_slot_state_isolation() {
+    using namespace strata::glimmer;
+    std::string err;
+    DFlashBatchSlotTable slots;
+    assert(slots.init(8, 64, 32, err));
+    assert(slots.begin_slot(0, err));
+    assert(slots.begin_slot(1, err));
+
+    assert(slots.mark_taps_ingested(0, 0, 128, err));
+    assert(slots.mark_taps_ingested(1, 0, 32, err));
+    assert(slots.can_propose(0, 128, err));
+    assert(!slots.can_propose(0, 127, err));
+    assert(slots.can_propose(1, 32, err));
+    assert(!slots.can_propose(1, 33, err));
+    assert(!slots.can_propose(0, 128 - 48, err)); // 80-token context exceeds the 64-token ring
+
+    const int32_t ids[] = {41, 42, 43};
+    assert(slots.begin_proposal(0, 128, 99, err));
+    assert(slots.set_offered_tokens(0, ids, 3, err));
+    const uint8_t accepted[] = {1, 1};
+    assert(slots.record_acceptance(0, accepted, 2, err));
+    assert(slots.get(0)->accepted_count == 2);
+    assert(slots.get(1)->draft_kv_len == 32 && !slots.get(1)->proposal_pending);
+    const uint8_t non_prefix_accept[] = {1, 0, 1};
+    assert(slots.begin_proposal(0, 128, 99, err));
+    assert(slots.set_offered_tokens(0, ids, 3, err));
+    assert(!slots.record_acceptance(0, non_prefix_accept, 3, err));
+
+    const uint64_t generation_before = slots.get(0)->generation;
+    assert(slots.cancel_slot(0, err));
+    assert(!slots.get(0)->active);
+    assert(slots.get(1)->active && slots.can_propose(1, 32, err));
+    assert(slots.begin_slot(0, err));
+    assert(slots.get(0)->generation > generation_before);
+    assert(!slots.get(0)->draft_kv_valid && slots.get(0)->draft_kv_len == 0);
+    assert(slots.mark_taps_ingested(0, 0, 16, err));
+    assert(slots.can_propose(0, 16, err));
+}
+
+void test_dflash_batch_prefix_copy_requires_payload_completion() {
+    using namespace strata::glimmer;
+    std::string err;
+    DFlashBatchSlotTable slots;
+    assert(slots.init(4, 64, 32, err));
+    assert(slots.begin_slot(0, err));
+    assert(slots.begin_slot(1, err));
+    assert(slots.mark_taps_ingested(0, 0, 150, err));
+
+    DFlashPrefixCopyPlan plan;
+    assert(slots.begin_prefix_copy(0, 1, 150, plan, err));
+    assert(plan.source_slot == 0 && plan.destination_slot == 1);
+    assert(plan.absolute_start == 86 && plan.token_count == 64);
+    assert(plan.ring_offset == 22 && plan.first_segment_tokens == 42 &&
+           plan.second_segment_tokens == 22);
+    assert(!slots.can_propose(1, 150, err));
+    assert(slots.complete_prefix_copy(plan, err));
+    assert(slots.get(1)->draft_kv_valid && slots.can_propose(1, 150, err));
+
+    assert(slots.begin_slot(2, err) == true);
+    assert(slots.begin_prefix_copy(0, 2, 150, plan, err));
+    const auto stale = plan;
+    assert(slots.cancel_slot(2, err));
+    assert(slots.begin_slot(2, err));
+    assert(!slots.complete_prefix_copy(stale, err));
+    assert(!slots.get(2)->draft_kv_valid);
+}
+
 void test_stage_pipeline_plan() {
     const auto on = make_stage_pipeline_plan(true, true, 4, true, 8);
     assert(on.enabled && on.microbatch_rows == 4 && on.microbatch_count == 2);
@@ -471,6 +560,9 @@ int main() {
     test_bad_bool_words_and_vision_modes();
     test_normalize_clamping();
     test_stage_pipeline_plan();
+    test_dflash_batch_ring_layout();
+    test_dflash_batch_slot_state_isolation();
+    test_dflash_batch_prefix_copy_requires_payload_completion();
     test_legacy_presence_flags();
     test_prefill_mxfp8_tristate();
     test_sm86_tristate_and_int8_prefill();
