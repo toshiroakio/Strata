@@ -129,7 +129,7 @@ jobs:
       - name: Run glimmer host tests
         run: |
           ./build/glimmer_multigpu_tests
-          ctest --test-dir build -R '^glimmer_unit_tests
+          ctest --test-dir build -R glimmer_unit_tests --output-on-failure
       - name: Cache statistics
         run: ccache -s | head -8
 
