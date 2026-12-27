@@ -1771,14 +1771,14 @@ struct GlimmerEngine::Impl {
         auto log_fallback = [&](const char* reason) {
             if (trace_label && fallback_logged && !*fallback_logged) {
                 std::fprintf(stderr,
-                             "[glimmer] stage-graph eager-fallback %s reason=%s\\n",
+                             "[glimmer] stage-graph eager-fallback %s reason=%s\n",
                              trace_label, reason ? reason : "unknown");
                 *fallback_logged = 1;
             }
         };
         auto log_capture = [&]() {
             if (trace_label && capture_logged && !*capture_logged) {
-                std::fprintf(stderr, "[glimmer] stage-graph capture-success %s\\n", trace_label);
+                std::fprintf(stderr, "[glimmer] stage-graph capture-success %s\n", trace_label);
                 *capture_logged = 1;
             }
         };
@@ -1800,6 +1800,12 @@ struct GlimmerEngine::Impl {
                 try {
                     body();
                 } catch (...) {
+                    if (!trace_label) {
+                        // Preserve the established behavior for non-stage graph users.
+                        (void)cudaStreamEndCapture(stream, &g);
+                        if (g) cudaGraphDestroy(g);
+                        throw;
+                    }
                     std::string reason = "non-standard exception";
                     try {
                         throw;
