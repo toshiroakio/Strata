@@ -213,7 +213,7 @@ public:
     int num_gpus = 1;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
     // Per-device accounting is sized for the supported 1..4 GPU topology.
-    // The execution path remains gated until all four stage handoffs are wired.
+    // Multi-GPU batching remains opt-in until the dedicated hardware acceptance run passes.
     size_t vram_bytes[4] = {0, 0, 0, 0};
 
     ~GlimmerModelData() { free_all(); }
