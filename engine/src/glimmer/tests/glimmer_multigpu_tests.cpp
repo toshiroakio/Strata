@@ -491,14 +491,14 @@ void test_four_v100_8x1m_real_gguf_budget() {
     const GlimmerPlacementPlan plan = plan_glimmer_placement(req);
     std::fprintf(stderr,
                  "[DIAG] 4-GPU placement: draft_device=%d n_gpus=%d valid=%d "
-                 "max_util=%.9Lf note=%s\\n",
+                 "max_util=%.9Lf note=%s\n",
                  plan.draft_device, plan.n_gpus, plan.multi_gpu_partition_valid ? 1 : 0,
                  static_cast<long double>(plan.multi_gpu_partition.max_utilization),
                  plan.note.c_str());
     for (int d = 0; d < req.n_gpus; ++d) {
         std::fprintf(stderr,
                      "[DIAG] GPU%d usable=%llu boundary=[%d,%d) layer_bytes=%llu "
-                     "util=%.9f\\n",
+                     "util=%.9f\n",
                      d,
                      static_cast<unsigned long long>(plan.usable_vram_bytes[d]),
                      plan.multi_gpu_partition.boundaries[static_cast<size_t>(d)],
@@ -604,9 +604,9 @@ void run_test(const char* name, void (*test_fn)()) {
     const int failures_before = g_fails;
     test_fn();
     if (g_fails == failures_before) {
-        std::printf("[PASS] %s\\n", name);
+        std::printf("[PASS] %s\n", name);
     } else {
-        std::printf("[FAIL] %s (%d failure(s))\\n", name, g_fails - failures_before);
+        std::printf("[FAIL] %s (%d failure(s))\n", name, g_fails - failures_before);
     }
 }
 
