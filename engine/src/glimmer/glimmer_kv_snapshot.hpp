@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -503,6 +505,259 @@ inline bool load_shared_kv_page_core(const std::string& path,
         return detail::fail(err, "kv snapshot: input read failed");
     }
     return decode_shared_kv_page_core(bytes.data(), bytes.size(), out, err);
+}
+
+
+// Payload archive is deliberately separate from allocator metadata. Each record
+// contains the bytes for one global physical page or one slot's SWA ring segment.
+// The runtime must still quiesce GPU writers and copy these bytes to host memory
+// before constructing an archive.
+inline constexpr uint64_t kPayloadMagic = 0x315941504B564C47ull; // "GLVKPAY1"
+inline constexpr uint32_t kPayloadVersion = 1;
+inline constexpr uint32_t kNoSlot = 0xffffffffu;
+inline constexpr uint64_t kMaxPayloadArchiveBytes = 1ull << 40; // 1 TiB hard decode limit
+inline constexpr uint64_t kMaxPayloadRecordBytes = 1ull << 34;  // 16 GiB per record
+inline constexpr uint64_t kMaxPayloadRecords = 1ull << 20;
+
+enum class PayloadPoolKind : uint32_t {
+    GlobalPhysicalPage = 1,
+    SwaSlotRingSegment = 2,
+};
+
+enum class PayloadKvFormat : uint32_t {
+    Fp16 = 1,
+    Q8_0 = 2,
+    Q5_0 = 3,
+    Q4_0 = 4,
+    Q4_1 = 5,
+    NvFp4 = 6,
+};
+
+struct KvPayloadRecord {
+    uint32_t device = 0;
+    uint32_t layer = 0;
+    PayloadPoolKind pool = PayloadPoolKind::GlobalPhysicalPage;
+    uint32_t slot = kNoSlot;       // kNoSlot for a globally shared physical page
+    uint32_t item_index = 0;       // physical page id or SWA ring-segment index
+    PayloadKvFormat format = PayloadKvFormat::Fp16;
+    std::vector<uint8_t> bytes;
+};
+
+struct KvPayloadArchive {
+    uint64_t model_fingerprint = 0;
+    uint64_t layout_fingerprint = 0;
+    std::vector<KvPayloadRecord> records;
+};
+
+namespace payload_detail {
+
+struct Writer {
+    std::vector<uint8_t> bytes;
+
+    bool append_u8(uint8_t v) {
+        if (bytes.size() >= kMaxPayloadArchiveBytes) return false;
+        bytes.push_back(v);
+        return true;
+    }
+    bool append_u32(uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            if (!append_u8(static_cast<uint8_t>((v >> (8 * i)) & 0xffu))) return false;
+        }
+        return true;
+    }
+    bool append_u64(uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            if (!append_u8(static_cast<uint8_t>((v >> (8 * i)) & 0xffull))) return false;
+        }
+        return true;
+    }
+    bool append_bytes(const uint8_t* p, size_t n) {
+        if ((n && p == nullptr) ||
+            static_cast<uint64_t>(n) > kMaxPayloadArchiveBytes -
+                                      static_cast<uint64_t>(bytes.size())) return false;
+        bytes.insert(bytes.end(), p, p + n);
+        return true;
+    }
+};
+
+inline bool validate(const KvPayloadArchive& archive, std::string& err) {
+    if (archive.model_fingerprint == 0 || archive.layout_fingerprint == 0) {
+        return fail(err, "kv payload archive: missing model/layout fingerprint");
+    }
+    if (archive.records.size() > kMaxPayloadRecords) {
+        return fail(err, "kv payload archive: too many payload records");
+    }
+    std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> seen;
+    uint64_t total = 0;
+    for (const auto& rec : archive.records) {
+        const auto pool = static_cast<uint32_t>(rec.pool);
+        const auto format = static_cast<uint32_t>(rec.format);
+        if (rec.device >= 4 || rec.layer >= 64 ||
+            (pool != static_cast<uint32_t>(PayloadPoolKind::GlobalPhysicalPage) &&
+             pool != static_cast<uint32_t>(PayloadPoolKind::SwaSlotRingSegment)) ||
+            format < static_cast<uint32_t>(PayloadKvFormat::Fp16) ||
+            format > static_cast<uint32_t>(PayloadKvFormat::NvFp4)) {
+            return fail(err, "kv payload archive: invalid device/layer/pool/format key");
+        }
+        if ((rec.pool == PayloadPoolKind::GlobalPhysicalPage && rec.slot != kNoSlot) ||
+            (rec.pool == PayloadPoolKind::SwaSlotRingSegment && rec.slot == kNoSlot)) {
+            return fail(err, "kv payload archive: invalid slot sentinel for pool kind");
+        }
+        if (rec.bytes.empty() ||
+            static_cast<uint64_t>(rec.bytes.size()) > kMaxPayloadRecordBytes) {
+            return fail(err, "kv payload archive: empty or oversized payload record");
+        }
+        const auto key = std::make_tuple(rec.device, rec.layer, pool, rec.slot, rec.item_index);
+        if (!seen.insert(key).second) {
+            return fail(err, "kv payload archive: duplicate device/layer/pool/slot/item record");
+        }
+        if (static_cast<uint64_t>(rec.bytes.size()) > kMaxPayloadArchiveBytes - total) {
+            return fail(err, "kv payload archive: total payload size exceeds limit");
+        }
+        total += static_cast<uint64_t>(rec.bytes.size());
+    }
+    return true;
+}
+
+inline bool read_bytes(Reader& r, size_t n, std::vector<uint8_t>& out) {
+    if (n > r.size - r.pos) return false;
+    out.assign(r.data + r.pos, r.data + r.pos + n);
+    r.pos += n;
+    return true;
+}
+
+} // namespace payload_detail
+
+inline bool encode_kv_payload_archive(const KvPayloadArchive& archive,
+                                      std::vector<uint8_t>& out,
+                                      std::string& err) {
+    if (!payload_detail::validate(archive, err)) return false;
+    payload_detail::Writer w;
+    if (!w.append_u64(kPayloadMagic) || !w.append_u32(kPayloadVersion) ||
+        !w.append_u64(archive.model_fingerprint) ||
+        !w.append_u64(archive.layout_fingerprint) ||
+        !w.append_u64(static_cast<uint64_t>(archive.records.size()))) {
+        return detail::fail(err, "kv payload archive: header exceeds size limit");
+    }
+    for (const auto& rec : archive.records) {
+        const uint64_t size = static_cast<uint64_t>(rec.bytes.size());
+        const uint64_t checksum = detail::fnv1a64(rec.bytes.data(), rec.bytes.size());
+        if (!w.append_u32(rec.device) || !w.append_u32(rec.layer) ||
+            !w.append_u32(static_cast<uint32_t>(rec.pool)) ||
+            !w.append_u32(rec.slot) || !w.append_u32(rec.item_index) ||
+            !w.append_u32(static_cast<uint32_t>(rec.format)) ||
+            !w.append_u64(size) || !w.append_u64(checksum) ||
+            !w.append_bytes(rec.bytes.data(), rec.bytes.size())) {
+            return detail::fail(err, "kv payload archive: record exceeds size limit");
+        }
+    }
+    const uint64_t archive_checksum = detail::fnv1a64(w.bytes.data(), w.bytes.size());
+    if (!w.append_u64(archive_checksum)) {
+        return detail::fail(err, "kv payload archive: checksum exceeds size limit");
+    }
+    out = std::move(w.bytes);
+    err.clear();
+    return true;
+}
+
+inline bool decode_kv_payload_archive(const uint8_t* bytes, size_t size,
+                                      KvPayloadArchive& out, std::string& err) {
+    constexpr size_t kMinimumBytes = 8 + 4 + 8 + 8 + 8 + 8;
+    if (!bytes || size < kMinimumBytes ||
+        static_cast<uint64_t>(size) > kMaxPayloadArchiveBytes) {
+        return detail::fail(err, "kv payload archive: invalid buffer size");
+    }
+    detail::Reader checksum_reader{bytes + size - 8, 8, 0};
+    uint64_t stored_checksum = 0;
+    if (!checksum_reader.read_u64(stored_checksum) ||
+        stored_checksum != detail::fnv1a64(bytes, size - 8)) {
+        return detail::fail(err, "kv payload archive: archive checksum mismatch");
+    }
+
+    detail::Reader r{bytes, size - 8, 0};
+    uint64_t magic = 0, count = 0;
+    uint32_t version = 0;
+    KvPayloadArchive tmp;
+    if (!r.read_u64(magic) || !r.read_u32(version) ||
+        !r.read_u64(tmp.model_fingerprint) ||
+        !r.read_u64(tmp.layout_fingerprint) ||
+        !r.read_u64(count) || magic != kPayloadMagic || version != kPayloadVersion ||
+        count > kMaxPayloadRecords) {
+        return detail::fail(err, "kv payload archive: unsupported header or record count");
+    }
+    tmp.records.reserve(static_cast<size_t>(count));
+    for (uint64_t i = 0; i < count; ++i) {
+        KvPayloadRecord rec;
+        uint32_t pool = 0, format = 0;
+        uint64_t payload_size = 0, checksum = 0;
+        if (!r.read_u32(rec.device) || !r.read_u32(rec.layer) ||
+            !r.read_u32(pool) || !r.read_u32(rec.slot) ||
+            !r.read_u32(rec.item_index) || !r.read_u32(format) ||
+            !r.read_u64(payload_size) || !r.read_u64(checksum) ||
+            payload_size == 0 || payload_size > kMaxPayloadRecordBytes ||
+            payload_size > static_cast<uint64_t>(r.size - r.pos) ||
+            payload_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return detail::fail(err, "kv payload archive: truncated or oversized payload record");
+        }
+        rec.pool = static_cast<PayloadPoolKind>(pool);
+        rec.format = static_cast<PayloadKvFormat>(format);
+        if (!payload_detail::read_bytes(r, static_cast<size_t>(payload_size), rec.bytes) ||
+            detail::fnv1a64(rec.bytes.data(), rec.bytes.size()) != checksum) {
+            return detail::fail(err, "kv payload archive: payload record checksum mismatch");
+        }
+        tmp.records.push_back(std::move(rec));
+    }
+    if (r.pos != r.size) return detail::fail(err, "kv payload archive: trailing or unparsed bytes");
+    if (!payload_detail::validate(tmp, err)) return false;
+    out = std::move(tmp);
+    err.clear();
+    return true;
+}
+
+inline bool save_kv_payload_archive_atomic(const KvPayloadArchive& archive,
+                                           const std::string& path,
+                                           std::string& err) {
+    if (path.empty()) return detail::fail(err, "kv payload archive: empty output path");
+    std::vector<uint8_t> bytes;
+    if (!encode_kv_payload_archive(archive, bytes, err)) return false;
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return detail::fail(err, "kv payload archive: cannot open temporary file");
+        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        f.flush();
+        if (!f) {
+            f.close();
+            std::remove(tmp.c_str());
+            return detail::fail(err, "kv payload archive: temporary write failed");
+        }
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return detail::fail(err, "kv payload archive: atomic rename failed");
+    }
+    err.clear();
+    return true;
+}
+
+inline bool load_kv_payload_archive(const std::string& path,
+                                    KvPayloadArchive& out,
+                                    std::string& err) {
+    if (path.empty()) return detail::fail(err, "kv payload archive: empty input path");
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return detail::fail(err, "kv payload archive: cannot open input file");
+    f.seekg(0, std::ios::end);
+    const std::streamoff end = f.tellg();
+    if (end < 0 || static_cast<uint64_t>(end) > kMaxPayloadArchiveBytes) {
+        return detail::fail(err, "kv payload archive: input file size exceeds limit");
+    }
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(static_cast<size_t>(end));
+    if (!bytes.empty()) f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!f || static_cast<size_t>(f.gcount()) != bytes.size()) {
+        return detail::fail(err, "kv payload archive: input read failed");
+    }
+    return decode_kv_payload_archive(bytes.data(), bytes.size(), out, err);
 }
 
 } // namespace strata::glimmer::kv_snapshot

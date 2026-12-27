@@ -543,6 +543,90 @@ void test_shared_kv_page_core_snapshot_roundtrip() {
     std::remove((path + ".tmp").c_str());
 }
 
+void test_shared_kv_payload_archive_roundtrip() {
+    using namespace kv_snapshot;
+    KvPayloadArchive archive;
+    archive.model_fingerprint = 0x9f4d2a1c77b30011ull;
+    archive.layout_fingerprint = 0x4d1f6b8720aa55c3ull;
+
+    KvPayloadRecord global;
+    global.device = 0;
+    global.layer = 3;
+    global.pool = PayloadPoolKind::GlobalPhysicalPage;
+    global.slot = kNoSlot;
+    global.item_index = 11;
+    global.format = PayloadKvFormat::Q8_0;
+    global.bytes = {0x10, 0x20, 0x30, 0x40, 0x50};
+
+    KvPayloadRecord swa;
+    swa.device = 2;
+    swa.layer = 17;
+    swa.pool = PayloadPoolKind::SwaSlotRingSegment;
+    swa.slot = 5;
+    swa.item_index = 0;
+    swa.format = PayloadKvFormat::Fp16;
+    swa.bytes = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+
+    archive.records = {global, swa};
+    std::vector<uint8_t> encoded;
+    std::string err;
+    CHECK(encode_kv_payload_archive(archive, encoded, err),
+          "global page and SWA payload records encode");
+    KvPayloadArchive restored;
+    CHECK(decode_kv_payload_archive(encoded.data(), encoded.size(), restored, err),
+          "payload archive decodes and verifies both checksums");
+    CHECK(restored.model_fingerprint == archive.model_fingerprint &&
+          restored.layout_fingerprint == archive.layout_fingerprint,
+          "payload archive retains model and layout fingerprints");
+    CHECK(restored.records.size() == 2 &&
+          restored.records[0].device == 0 && restored.records[0].layer == 3 &&
+          restored.records[0].pool == PayloadPoolKind::GlobalPhysicalPage &&
+          restored.records[0].slot == kNoSlot && restored.records[0].item_index == 11 &&
+          restored.records[0].format == PayloadKvFormat::Q8_0 &&
+          restored.records[0].bytes == global.bytes,
+          "global physical-page payload identity and bytes round-trip");
+    CHECK(restored.records.size() == 2 &&
+          restored.records[1].device == 2 && restored.records[1].layer == 17 &&
+          restored.records[1].pool == PayloadPoolKind::SwaSlotRingSegment &&
+          restored.records[1].slot == 5 && restored.records[1].format == PayloadKvFormat::Fp16 &&
+          restored.records[1].bytes == swa.bytes,
+          "per-slot SWA ring payload identity and bytes round-trip");
+
+    std::vector<uint8_t> corrupted = encoded;
+    if (corrupted.size() > 80) corrupted[80] ^= 0x01u;
+    KvPayloadArchive unchanged;
+    unchanged.model_fingerprint = 7;
+    CHECK(!decode_kv_payload_archive(corrupted.data(), corrupted.size(), unchanged, err),
+          "payload corruption is rejected");
+    CHECK(unchanged.model_fingerprint == 7 && unchanged.records.empty(),
+          "failed payload decode leaves the destination archive unchanged");
+
+    KvPayloadArchive duplicate = archive;
+    duplicate.records.push_back(global);
+    std::vector<uint8_t> ignored;
+    CHECK(!encode_kv_payload_archive(duplicate, ignored, err),
+          "duplicate device/layer/pool/slot/item records are rejected");
+
+    KvPayloadArchive invalid = archive;
+    invalid.records[0].slot = 0;
+    CHECK(!encode_kv_payload_archive(invalid, ignored, err),
+          "global page record cannot carry a conversation slot id");
+
+    const std::string path = "glimmer_kv_payload_archive_test.bin";
+    std::remove(path.c_str());
+    CHECK(save_kv_payload_archive_atomic(archive, path, err),
+          "payload archive saves via temporary file and atomic rename");
+    KvPayloadArchive from_file;
+    CHECK(load_kv_payload_archive(path, from_file, err),
+          "payload archive reloads from disk");
+    CHECK(from_file.records.size() == 2 &&
+          from_file.records[0].bytes == global.bytes &&
+          from_file.records[1].bytes == swa.bytes,
+          "payload archive file round-trip retains record data");
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+}
+
 void test_four_v100_8x1m_real_gguf_budget() {
     // Official Meta Muse-Glimmer-1.5-30B INT4-Q4_K GGUF:
     // 15,686,273,440-byte target + 1,883,980,192-byte DFlash-2 file.
@@ -743,6 +827,7 @@ int main() {
     run_test("test_minimax_vs_bruteforce_sweep", test_minimax_vs_bruteforce_sweep);
     run_test("test_distributed_paged_kv_layout", test_distributed_paged_kv_layout);
     run_test("test_shared_kv_page_core_snapshot_roundtrip", test_shared_kv_page_core_snapshot_roundtrip);
+    run_test("test_shared_kv_payload_archive_roundtrip", test_shared_kv_payload_archive_roundtrip);
     run_test("test_four_v100_8x1m_real_gguf_budget", test_four_v100_8x1m_real_gguf_budget);
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
