@@ -1619,6 +1619,8 @@ struct GlimmerEngine::Impl {
     // Per-stage graphs: mode 0 = greedy argmax, mode 1 = raw logits.
     cudaGraphExec_t graph_stage_batch[4][2] = {};
     uint8_t graph_stage_batch_state[4][2] = {};
+    uint8_t graph_stage_batch_capture_logged[4][2] = {};
+    uint8_t graph_stage_batch_fallback_logged[4][2] = {};
     PinnedBuf<int32_t> h_df_anchor;
 
     struct RepackedEntry {
@@ -1762,64 +1764,117 @@ struct GlimmerEngine::Impl {
     bool run_or_capture_graph(int dev, cudaStream_t stream,
                               cudaGraphExec_t& exec, uint8_t& state, Fn&& body,
                               cudaGraph_t* out_raw_graph = nullptr,
-                              bool warmup_first = false) {
+                              bool warmup_first = false,
+                              const char* trace_label = nullptr,
+                              uint8_t* capture_logged = nullptr,
+                              uint8_t* fallback_logged = nullptr) {
+        auto log_fallback = [&](const char* reason) {
+            if (trace_label && fallback_logged && !*fallback_logged) {
+                std::fprintf(stderr,
+                             "[glimmer] stage-graph eager-fallback %s reason=%s\\n",
+                             trace_label, reason ? reason : "unknown");
+                *fallback_logged = 1;
+            }
+        };
+        auto log_capture = [&]() {
+            if (trace_label && capture_logged && !*capture_logged) {
+                std::fprintf(stderr, "[glimmer] stage-graph capture-success %s\\n", trace_label);
+                *capture_logged = 1;
+            }
+        };
+
         if (state == 0 && warmup_first) {
             // Run 1 eager pass first so cuBLASLt heuristic caches & lazy modules initialize outside capture.
             state = 1;
             body();
             return true;
         }
+
+        std::string capture_failure;
         if (state < 2) {
             state = 2;
             cudaGraph_t g = nullptr;
-            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            const cudaError_t begin_err =
+                cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            if (begin_err == cudaSuccess) {
                 try {
                     body();
                 } catch (...) {
-                    cudaStreamEndCapture(stream, &g);
+                    std::string reason = "non-standard exception";
+                    try {
+                        throw;
+                    } catch (const std::exception& e) {
+                        reason = e.what();
+                    } catch (...) {
+                    }
+                    // End and discard the partial capture before retrying the complete body eagerly.
+                    (void)cudaStreamEndCapture(stream, &g);
                     if (g) cudaGraphDestroy(g);
-                    throw;
+                    (void)cudaGetLastError();
+                    if (exec) {
+                        (void)cudaSetDevice(dev);
+                        (void)cudaGraphExecDestroy(exec);
+                        exec = nullptr;
+                    }
+                    state = 2; // Do not repeatedly attempt a capture that failed inside its body.
+                    log_fallback(reason.c_str());
+                    body();
+                    return true; // The eager retry has already executed; the caller must not run it twice.
                 }
-                if (cudaStreamEndCapture(stream, &g) == cudaSuccess && g) {
+
+                const cudaError_t end_err = cudaStreamEndCapture(stream, &g);
+                if (end_err == cudaSuccess && g) {
                     const cudaError_t inst_err = cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
                     if (inst_err != cudaSuccess) {
-                        cudaGetLastError();
-                        cudaGraphDestroy(g);
+                        capture_failure = std::string("cudaGraphInstantiate: ") + cudaGetErrorString(inst_err);
+                        (void)cudaGetLastError();
+                        (void)cudaGraphDestroy(g);
                         exec = nullptr;
                     } else if (exec) {
                         const cudaError_t up_err = cudaGraphUpload(exec, stream);
                         if (up_err != cudaSuccess) {
-                            cudaGetLastError();
-                            cudaSetDevice(dev);
-                            cudaGraphExecDestroy(exec);
-                            cudaGraphDestroy(g);
+                            capture_failure = std::string("cudaGraphUpload: ") + cudaGetErrorString(up_err);
+                            (void)cudaGetLastError();
+                            (void)cudaSetDevice(dev);
+                            (void)cudaGraphExecDestroy(exec);
+                            (void)cudaGraphDestroy(g);
                             exec = nullptr;
                         } else if (out_raw_graph != nullptr) {
                             if (*out_raw_graph) cudaGraphDestroy(*out_raw_graph);
                             *out_raw_graph = g;
                         } else {
-                            cudaGraphDestroy(g);
+                            (void)cudaGraphDestroy(g);
                         }
                     } else {
-                        cudaGraphDestroy(g);
+                        capture_failure = "cudaGraphInstantiate returned no executable graph";
+                        (void)cudaGraphDestroy(g);
                     }
                 } else {
-                    cudaGetLastError();
-                    if (g) cudaGraphDestroy(g);
+                    capture_failure = std::string("cudaStreamEndCapture: ") + cudaGetErrorString(end_err);
+                    (void)cudaGetLastError();
+                    if (g) (void)cudaGraphDestroy(g);
                 }
             } else {
-                cudaGetLastError();
+                capture_failure = std::string("cudaStreamBeginCapture: ") + cudaGetErrorString(begin_err);
+                (void)cudaGetLastError();
             }
         }
+
         if (exec) {
-            if (cudaGraphLaunch(exec, stream) == cudaSuccess) {
+            const cudaError_t launch_err = cudaGraphLaunch(exec, stream);
+            if (launch_err == cudaSuccess) {
+                log_capture();
                 return true;
             }
-            cudaGetLastError();
-            cudaSetDevice(dev);
-            cudaGraphExecDestroy(exec);
+            capture_failure = std::string("cudaGraphLaunch: ") + cudaGetErrorString(launch_err);
+            (void)cudaGetLastError();
+            (void)cudaSetDevice(dev);
+            (void)cudaGraphExecDestroy(exec);
             exec = nullptr;
         }
+
+        if (capture_failure.empty()) capture_failure = "graph unavailable after prior capture attempt";
+        log_fallback(capture_failure.c_str());
         return false;
     }
 
@@ -3168,6 +3223,8 @@ struct GlimmerEngine::Impl {
                     graph_stage_batch[stage][mode] = nullptr;
                 }
                 graph_stage_batch_state[stage][mode] = 0;
+                graph_stage_batch_capture_logged[stage][mode] = 0;
+                graph_stage_batch_fallback_logged[stage][mode] = 0;
             }
         }
         cudaSetDevice(0);
@@ -3474,6 +3531,8 @@ struct GlimmerEngine::Impl {
                     graph_stage_batch[stage][mode] = nullptr;
                 }
                 graph_stage_batch_state[stage][mode] = 0;
+                graph_stage_batch_capture_logged[stage][mode] = 0;
+                graph_stage_batch_fallback_logged[stage][mode] = 0;
             }
         }
         cudaSetDevice(0);
@@ -7885,8 +7944,14 @@ struct GlimmerEngine::Impl {
                 };
                 auto& exec = graph_stage_batch[stage][graph_mode];
                 auto& state = graph_stage_batch_state[stage][graph_mode];
-                if (!run_or_capture_graph(stage, ws[stage].stream, exec, state,
-                                          stage_body, nullptr, /*warmup_first=*/true)) {
+                char stage_graph_label[48];
+                std::snprintf(stage_graph_label, sizeof(stage_graph_label),
+                              "stage=%d mode=%s", stage, graph_mode == 0 ? "greedy" : "raw");
+                if (!run_or_capture_graph(
+                        stage, ws[stage].stream, exec, state, stage_body, nullptr,
+                        /*warmup_first=*/true, stage_graph_label,
+                        &graph_stage_batch_capture_logged[stage][graph_mode],
+                        &graph_stage_batch_fallback_logged[stage][graph_mode])) {
                     stage_body();
                 }
             }
