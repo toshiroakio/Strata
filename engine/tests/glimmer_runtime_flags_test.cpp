@@ -184,6 +184,7 @@ void test_defaults() {
     assert(!f.kvq_tc_split && f.kvq_tc_split_override == -1);
     assert(!f.sm86_int8_prefill);
     assert(!f.batch_sync_consolidate);
+    assert(!f.volta_paged_splitk);
     assert(!f.vision_gpu_fast);
     assert(!f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Off);
@@ -227,6 +228,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_KVQ_TC_SPLIT", "true"},
         {"GLIMMER_SM86_INT8_PREFILL", "1"},
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
+        {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
         {"GLIMMER_PACK_Q4K", "false"},
@@ -267,6 +269,7 @@ void test_all_env_vars_parsed() {
     assert(f.kvq_tc_split && f.kvq_tc_split_override == 1);
     assert(f.sm86_int8_prefill);
     assert(f.batch_sync_consolidate);
+    assert(f.volta_paged_splitk);
     assert(f.vision_gpu_fast);
     assert(f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Resident);
@@ -289,6 +292,7 @@ void test_bad_bool_words_and_vision_modes() {
         {"GLIMMER_TILES70_WARPS", "true"},
         {"NCXV_THREADS", "0"},
         {"GLIMMER_VISION_GPU_FAST", "false"},
+        {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "false"},
         {"GLIMMER_VISION_GPU_RESIDENT", "true"},
         {"GLIMMER_DRAFT_DEVICE", "0"},
     };

@@ -2549,7 +2549,8 @@ struct GlimmerEngine::Impl {
             }
 
             // Split-KV + TC16 Split-K scratch
-            if ((use_kv_split || (paged_batch_active && model.num_gpus > 1 && w.sm_major == 7)) &&
+            if ((use_kv_split || (paged_batch_active && flags.volta_paged_splitk &&
+                                      model.num_gpus > 1 && w.sm_major == 7)) &&
                 cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                 const size_t n_ml = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
                                     static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
@@ -7655,7 +7656,8 @@ struct GlimmerEngine::Impl {
             }
             if (!paged_tc_ok) {
                 bool paged_v70_ok = false;
-                if (model.num_gpus > 1 && w.sm_major == 7 && w.kv_part_o != nullptr) {
+                if (flags.volta_paged_splitk && model.num_gpus > 1 &&
+                    w.sm_major == 7 && w.kv_part_o != nullptr) {
                     const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) *
                                                static_cast<size_t>(cfg.n_head) *
                                                static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
