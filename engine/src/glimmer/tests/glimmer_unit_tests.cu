@@ -4434,7 +4434,7 @@ static void test_stage_pipeline_p2p_event_order() {
     int device_count = 0;
     GLIMMER_CUDA_CHECK(cudaGetDeviceCount(&device_count));
     if (device_count < 4) {
-        std::printf("[SKIP] test_stage_pipeline_p2p_event_order (requires 4 visible CUDA devices)\\n");
+        std::printf("[SKIP] test_stage_pipeline_p2p_event_order (requires 4 visible CUDA devices)\n");
         return;
     }
     for (int src = 0; src < 4; ++src) {
@@ -4443,7 +4443,7 @@ static void test_stage_pipeline_p2p_event_order() {
             int can_peer = 0;
             GLIMMER_CUDA_CHECK(cudaDeviceCanAccessPeer(&can_peer, src, dst));
             if (!can_peer) {
-                std::printf("[SKIP] test_stage_pipeline_p2p_event_order (no P2P access %d -> %d)\\n",
+                std::printf("[SKIP] test_stage_pipeline_p2p_event_order (no P2P access %d -> %d)\n",
                             src, dst);
                 return;
             }
@@ -4567,7 +4567,7 @@ static void test_stage_pipeline_p2p_event_order() {
     GLIMMER_CUDA_CHECK(cudaStreamSynchronize(devices[3].stream));
     CHECK_EQ(got, static_cast<uint32_t>(kMicrobatches + 4),
              "four-stage P2P pipeline lost or reordered a microbatch");
-    std::printf("[PASS] test_stage_pipeline_p2p_event_order (4 GPUs, 8 microbatches, source reuse fences)\\n");
+    std::printf("[PASS] test_stage_pipeline_p2p_event_order (4 GPUs, 8 microbatches, source reuse fences)\n");
 }
 
 static void test_volta_paged_splitk_parity(const cudaDeviceProp& prop) {
