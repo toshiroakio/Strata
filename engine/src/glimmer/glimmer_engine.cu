@@ -62,6 +62,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
