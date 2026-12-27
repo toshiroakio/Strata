@@ -312,6 +312,7 @@ void test_bad_bool_words_and_vision_modes() {
     assert(f.tiles70_warps == 8);
     assert(f.ncxv_threads == 0 && f.ncxv_threads_invalid);
     assert(f.vision_fast_mode() == VisionFastMode::Off);
+    assert(!f.stage_pipeline);
     assert(f.draft_device == DraftDevicePref::Dev0);
 
     // Stream2Slot mode when fast=1 and resident=0.
@@ -440,15 +441,17 @@ void test_sm86_tristate_and_int8_prefill() {
 }
 
 void test_stage_pipeline_plan() {
-    const auto on = make_stage_pipeline_plan(true, true, 4, 8);
+    const auto on = make_stage_pipeline_plan(true, true, 4, true, 8);
     assert(on.enabled && on.microbatch_rows == 4 && on.microbatch_count == 2);
-    const auto wider = make_stage_pipeline_plan(true, true, 4, 32);
+    const auto wider = make_stage_pipeline_plan(true, true, 4, true, 32);
     assert(wider.enabled && wider.microbatch_rows == 4 && wider.microbatch_count == 8);
-    assert(!make_stage_pipeline_plan(false, true, 4, 8).enabled);
-    assert(!make_stage_pipeline_plan(true, false, 4, 8).enabled);
-    assert(!make_stage_pipeline_plan(true, true, 3, 8).enabled);
-    assert(!make_stage_pipeline_plan(true, true, 4, 4).enabled);
-    assert(!make_stage_pipeline_plan(true, true, 4, 10).enabled);
+    assert(!make_stage_pipeline_plan(false, true, 4, true, 8).enabled);
+    assert(!make_stage_pipeline_plan(true, false, 4, true, 8).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 3, true, 8).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 4, false, 8).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 4, true, 4).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 4, true, 10).enabled);
+    assert(!make_stage_pipeline_plan(true, true, 4, true, 68).enabled);
 }
 
 void test_from_process_env_smoke() {

@@ -12,11 +12,13 @@ struct StagePipelinePlan {
 };
 
 constexpr StagePipelinePlan make_stage_pipeline_plan(
-    bool opt_in, bool p2p_available, int num_gpus, int padded_rows) noexcept {
+    bool opt_in, bool p2p_available, int num_gpus,
+    bool ordered_stage_layout, int padded_rows) noexcept {
     constexpr int kStageCount = 4;
     constexpr int kMicrobatchRows = 4;
-    if (!opt_in || !p2p_available || num_gpus != kStageCount ||
-        padded_rows < 2 * kMicrobatchRows || (padded_rows % kMicrobatchRows) != 0) {
+    if (!opt_in || !p2p_available || num_gpus != kStageCount || !ordered_stage_layout ||
+        padded_rows < 2 * kMicrobatchRows || padded_rows > 64 ||
+        (padded_rows % kMicrobatchRows) != 0) {
         return {};
     }
     return {true, kMicrobatchRows, padded_rows / kMicrobatchRows};

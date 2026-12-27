@@ -8277,8 +8277,26 @@ struct GlimmerEngine::Impl {
 
         // 2. Execute bucketed CUDA graph (or eager if CPU FFN split / profiling active).
         const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
+        bool ordered_stage_layout = (model.num_gpus == 4 && !model.layers.empty());
+        int previous_stage = -1;
+        int stage_transitions = 0;
+        for (const auto& layer : model.layers) {
+            const int layer_dev = layer.device;
+            if (layer_dev < 0 || layer_dev >= model.num_gpus) {
+                ordered_stage_layout = false;
+                break;
+            }
+            if (previous_stage < 0) {
+                if (layer_dev != 0) ordered_stage_layout = false;
+            } else if (layer_dev != previous_stage) {
+                if (layer_dev != previous_stage + 1) ordered_stage_layout = false;
+                ++stage_transitions;
+            }
+            previous_stage = layer_dev;
+        }
+        ordered_stage_layout = ordered_stage_layout && previous_stage == 3 && stage_transitions == 3;
         const auto stage_plan = make_stage_pipeline_plan(
-            flags.stage_pipeline, p2p_ok, model.num_gpus, B_exec);
+            flags.stage_pipeline, p2p_ok, model.num_gpus, ordered_stage_layout, B_exec);
         const bool stage_pipeline = stage_plan.enabled && !has_cpu_ffn && !prof_ops_active;
         auto run_body = [&]() {
             if (stage_pipeline) {
