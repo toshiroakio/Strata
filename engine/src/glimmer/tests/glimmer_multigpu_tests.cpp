@@ -7,7 +7,7 @@
 //   3. hand-computed expectations for targeted scenarios (fixed-byte overhead,
 //      one huge layer, a starved card, refusals, validation, overflow).
 
-#include "glimmer_multigpu.hpp"
+#include "glimmer_planner.hpp"
 
 #include <array>
 #include <cmath>
@@ -425,6 +425,124 @@ void test_fixed_bytes_tail_overhead() {
 // Systematic sweep: many small deterministic cases, comparing the solver's
 // feasibility and minimax value against the brute-force oracle, plus full
 // partition-consistency checks on every successful solve.
+void test_four_v100_8x1m_real_gguf_budget() {
+    // Official Meta Muse-Glimmer-1.5-30B INT4-Q4_K GGUF:
+    // 15,686,273,440-byte target + 1,883,980,192-byte DFlash-2 file.
+    // Tensor shapes from the model GGUF card: H=6656, FFN=19968, V=202048,
+    // 52 layers, 32 Q heads / 2 KV heads, D=128; Q4_K blocks are 256 values / 144 bytes.
+    constexpr uint64_t q4k_block_bytes = 144;
+    constexpr uint64_t q4k_block_elems = 256;
+    constexpr uint64_t target_file_bytes = 15686273440ull;
+    constexpr uint64_t draft_file_bytes = 1883980192ull;
+    constexpr uint64_t vocab = 202048ull;
+    constexpr uint64_t hidden = 6656ull;
+    constexpr uint64_t ffn_dim = 19968ull;
+    constexpr uint64_t q_dim = 32ull * 128ull;
+    constexpr uint64_t kv_dim = 2ull * 128ull;
+    constexpr auto q4k_matrix_bytes = [](uint64_t rows, uint64_t cols) constexpr {
+        return (rows * cols / q4k_block_elems) * q4k_block_bytes;
+    };
+
+    const uint64_t ffn_per_layer =
+        3ull * q4k_matrix_bytes(hidden, ffn_dim);
+    const uint64_t attn_per_layer =
+        q4k_matrix_bytes(hidden, q_dim) +
+        2ull * q4k_matrix_bytes(hidden, kv_dim) +
+        q4k_matrix_bytes(hidden, q_dim) +
+        q4k_matrix_bytes(q_dim, hidden);
+    const uint64_t norm_per_layer = 6ull * hidden * sizeof(float);
+    const uint64_t non_ffn_per_layer = attn_per_layer + norm_per_layer;
+    const uint64_t output_weight_bytes = q4k_matrix_bytes(hidden, vocab);
+    const uint64_t embedding_host_bytes = q4k_matrix_bytes(hidden, vocab);
+    const uint64_t output_and_norm_bytes = output_weight_bytes + hidden * sizeof(float);
+    const uint64_t selector_raw_bytes = 2ull * q4k_matrix_bytes(vocab, 256ull);
+    const uint64_t selector_bf16_bytes = 2ull * vocab * 256ull * sizeof(uint16_t);
+
+    // Check that the GGUF's published file size accounts for the computed tensor payloads.
+    const uint64_t tensor_payload_upper_bound =
+        52ull * (ffn_per_layer + non_ffn_per_layer) +
+        output_and_norm_bytes + embedding_host_bytes;
+    CHECK(tensor_payload_upper_bound <= target_file_bytes,
+          "calculated target tensor payload must fit within the real GGUF file");
+    CHECK(target_file_bytes - tensor_payload_upper_bound < 16ull * kMiB,
+          "target GGUF tensor estimate must reconcile to file size within metadata/alignment");
+
+    CHECK(glimmer_batch_prefill_chunk(8) == 256);
+    CHECK(glimmer_batch_prefill_chunk(16) == 64);
+
+    GlimmerPlacementRequest req{};
+    req.n_gpus = 4;
+    req.requested_ctx = 1000000;
+    req.requested_parallel = 8;
+    req.host_ram_available_bytes = 128ull * kGiB;
+    req.host_pin_ceiling_bytes = 64ull * kGiB;
+    req.draft_policy = GlimmerDraftPolicy::On;
+    req.draft_bytes = draft_file_bytes - selector_raw_bytes;
+    req.selector_bytes = selector_bf16_bytes;
+    req.head_and_norms_bytes = output_and_norm_bytes;
+    req.output_weight_qtype = 12; // GGML_TYPE_Q4_K
+    req.arch_override = GlimmerArchClass::Volta;
+    for (int l = 0; l < kGlimmerLayers; ++l) {
+        req.layer_ffn_bytes[static_cast<size_t>(l)] = ffn_per_layer;
+        req.layer_non_ffn_bytes[static_cast<size_t>(l)] = non_ffn_per_layer;
+    }
+    for (int d = 0; d < 4; ++d) req.vram_bytes[d] = 32ull * kGiB;
+
+    const GlimmerPlacementPlan plan = plan_glimmer_placement(req);
+    CHECK(plan.n_gpus == 4, "real-GGUF plan retains four V100 devices");
+    CHECK(plan.ctx == 1000000 && plan.parallel == 8, "real-GGUF plan retains 8x1m");
+    CHECK(plan.global_kv_format == GlimmerKvFormat::Q4_1,
+          "Volta auto policy selects Q4_1 for parallel>=8 / long context");
+    CHECK(plan.global_kv_total_bytes == 33280000000ull,
+          "Q4_1 global KV matches estimate_global_kv_bytes");
+    CHECK(plan.swa_kv_format == GlimmerKvFormat::Fp16,
+          "C8 SWA remains FP16 on the available aggregate VRAM");
+    CHECK(plan.swa_ring_tokens == 2304, "8-slot batch uses a 2304-token SWA ring");
+    CHECK(plan.swa_kv_bytes == 736100352ull,
+          "SWA KV matches estimate_swa_kv_bytes for 2304-token ring");
+    CHECK(plan.kv_resident_layers == 13,
+          "all 13 global layers remain VRAM-resident");
+    CHECK(plan.global_kv_vram_bytes == plan.global_kv_total_bytes,
+          "all global KV bytes are budgeted in VRAM");
+    CHECK(plan.global_kv_ram_tier1_bytes == 0 && plan.global_kv_ssd_tier2_bytes == 0,
+          "8x1m does not require RAM or SSD KV tiers on 4x32-GiB V100");
+    CHECK(plan.multi_gpu_partition_valid, "real-GGUF four-GPU minimax placement fits");
+    CHECK(plan.draft_device == 3,
+          "equal V100s place DFlash-2 on the tail GPU to avoid duplicating the LM head");
+    CHECK(plan.draft_device >= 0 && plan.draft_device < 4,
+          "DFlash-2 is assigned to a concrete device with reserved headroom");
+    const int expected_boundaries[5] = {0, 15, 28, 43, 52};
+    CHECK(std::fabs(plan.multi_gpu_partition.max_utilization - 0.4342340038668725) <= 1e-9,
+          "real-GGUF minimax utilization matches the four-stage partition");
+    for (int d = 0; d <= 4; ++d) {
+        CHECK(plan.multi_gpu_partition.boundaries[static_cast<size_t>(d)] == expected_boundaries[d],
+              "real-GGUF planner returns the expected contiguous layer ranges");
+    }
+    for (int d = 0; d < 4; ++d) {
+        CHECK(plan.multi_gpu_partition.utilization[static_cast<size_t>(d)] <= 1.0,
+              "every real-GGUF stage fits within post-reserve V100 VRAM");
+    }
+
+    req.kv_override = GlimmerKvFormat::Q8_0;
+    const GlimmerPlacementPlan q8_plan = plan_glimmer_placement(req);
+    CHECK(q8_plan.global_kv_total_bytes == 56576000000ull,
+          "Q8_0 override matches estimate_global_kv_bytes");
+    CHECK(q8_plan.multi_gpu_partition_valid,
+          "Q8_0 8x1m also fits per-device VRAM on four 32-GiB V100s");
+    CHECK(q8_plan.global_kv_ram_tier1_bytes == 0 && q8_plan.global_kv_ssd_tier2_bytes == 0,
+          "Q8_0 override also avoids RAM/SSD KV tiers");
+
+    req.kv_override = GlimmerKvFormat::Fp16;
+    const GlimmerPlacementPlan fp16_plan = plan_glimmer_placement(req);
+    CHECK(fp16_plan.global_kv_total_bytes == 106496000000ull,
+          "FP16 override matches estimate_global_kv_bytes");
+    CHECK(!fp16_plan.multi_gpu_partition_valid,
+          "FP16 8x1m is refused because no four-card contiguous partition fits");
+    std::printf("[PASS] test_four_v100_8x1m_real_gguf_budget\n");
+}
+
+
+
 void test_minimax_vs_bruteforce_sweep() {
     Rng rng{0x243F6A8885A308D3ull};  // fixed seed -> reproducible
     const double tol = 1e-9;
@@ -479,6 +597,7 @@ int main() {
     test_n_gpus_equals_n_layers();
     test_fixed_bytes_tail_overhead();
     test_minimax_vs_bruteforce_sweep();
+    test_four_v100_8x1m_real_gguf_budget();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
         return 1;

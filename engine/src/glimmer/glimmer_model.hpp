@@ -149,6 +149,9 @@ struct GlimmerLoadOptions {
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
+    bool use_multi_gpu_boundaries = false;
+    int layer_boundaries[5] = {0, 0, 0, 0, 52}; // [0..gpus], supplied by the placement planner for 3/4 GPUs
+    int preferred_draft_device = -1; // planner-selected device for 3/4-GPU DFlash placement
 };
 
 struct CudaError : std::runtime_error {
@@ -209,26 +212,34 @@ public:
 
     int num_gpus = 1;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
-    size_t vram_bytes[2] = {0, 0};
+    // Per-device accounting is sized for the supported 1..4 GPU topology.
+    // The execution path remains gated until all four stage handoffs are wired.
+    size_t vram_bytes[4] = {0, 0, 0, 0};
 
     ~GlimmerModelData() { free_all(); }
 
     void free_all() {
-        for (void* p : allocs_dev0_) { cudaSetDevice(0); cudaFree(p); }
-        for (void* p : allocs_dev1_) { cudaSetDevice(1); cudaFree(p); }
-        allocs_dev0_.clear();
-        allocs_dev1_.clear();
+        for (int dev = 0; dev < 4; ++dev) {
+            if (allocs_dev_[dev].empty()) continue;
+            (void)cudaSetDevice(dev);
+            for (void* p : allocs_dev_[dev]) {
+                if (p) (void)cudaFree(p);
+            }
+            allocs_dev_[dev].clear();
+        }
         if (h_sel_pred) { cudaFreeHost(h_sel_pred); h_sel_pred = nullptr; }
         if (h_sel_succ) { cudaFreeHost(h_sel_succ); h_sel_succ = nullptr; }
         h_sel_pred_bytes = 0;
         h_sel_succ_bytes = 0;
         selector_on_host = false;
-        vram_bytes[0] = 0;
-        vram_bytes[1] = 0;
+        for (size_t& bytes : vram_bytes) bytes = 0;
     }
 
     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        if (dev < 0 || dev >= 4) {
+            throw std::runtime_error("GlimmerModelData GPU allocation device must be in 0..3");
+        }
+        auto& vec = allocs_dev_[dev];
         vec.reserve(vec.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         void* d = nullptr;
@@ -242,7 +253,10 @@ public:
     }
 
     void replace_gpu_alloc(int dev, void* old_ptr, void* new_ptr, size_t old_bytes, size_t new_bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        if (dev < 0 || dev >= 4) {
+            throw std::runtime_error("GlimmerModelData GPU replacement device must be in 0..3");
+        }
+        auto& vec = allocs_dev_[dev];
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         bool replaced = false;
         for (void*& p : vec) {
@@ -696,7 +710,10 @@ public:
 
     void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus,
               int split_override = 0, const GlimmerLoadOptions& opts = {}) {
-        if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
+        if (gpus < 1 || gpus > 4) throw std::runtime_error("Supported --gpus: 1..4");
+        if (gpus > 2 && !opts.use_multi_gpu_boundaries) {
+            throw std::runtime_error("3/4-GPU Glimmer loading requires planner-provided layer boundaries");
+        }
         num_gpus = gpus;
 
         auto gm = GgufReader::open(target_gguf);
@@ -765,9 +782,9 @@ public:
 
         if (num_gpus == 1) {
             split_layer = cfg.n_layers;
-        } else if (split_override > 0 && split_override < cfg.n_layers) {
+        } else if (num_gpus == 2 && split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
-        } else {
+        } else if (num_gpus == 2) {
             double bw0 = 1.0, bw1 = 1.0;
             cudaDeviceProp p0{}, p1{};
             if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
@@ -779,15 +796,34 @@ public:
             split_layer = std::max(1, std::min(cfg.n_layers - 1, auto_s));
             std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
                          split_layer, cfg.n_layers, bw0, bw1);
+        } else {
+            if (opts.layer_boundaries[0] != 0 ||
+                opts.layer_boundaries[num_gpus] != cfg.n_layers) {
+                throw std::runtime_error("Invalid planner layer boundaries for multi-GPU Glimmer load");
+            }
+            for (int d = 0; d < num_gpus; ++d) {
+                if (opts.layer_boundaries[d + 1] <= opts.layer_boundaries[d]) {
+                    throw std::runtime_error("Planner must assign a non-empty contiguous layer range to every GPU");
+                }
+            }
+            split_layer = opts.layer_boundaries[1];
         }
-        const int tail_dev = (num_gpus == 1) ? 0 : 1;
+        const int tail_dev = num_gpus - 1;
+        auto device_for_layer = [&](int layer) {
+            if (num_gpus == 1) return 0;
+            if (num_gpus == 2) return (layer < split_layer) ? 0 : 1;
+            for (int d = 0; d < num_gpus; ++d) {
+                if (layer >= opts.layer_boundaries[d] && layer < opts.layer_boundaries[d + 1]) return d;
+            }
+            throw std::runtime_error("Layer is outside the planner-provided multi-GPU partition");
+        };
 
         layers.resize(static_cast<size_t>(cfg.n_layers));
         const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
         for (int l = 0; l < cfg.n_layers; ++l) {
-            const int dev = (l < split_layer) ? 0 : 1;
+            const int dev = device_for_layer(l);
             auto& lw = layers[l];
             lw.device = dev;
             const std::string p = "blk." + std::to_string(l) + ".";
@@ -815,7 +851,8 @@ public:
                                  opts.pack_q4k_sm70, opts.tiles70_sm70);
 
         if (!draft_gguf.empty()) {
-            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
+            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector,
+                                                          opts.preferred_draft_device);
             if (chosen_draft_dev != tail_dev) {
                 output_weight_draft = load_mat(gm, out_name, chosen_draft_dev, cfg.n_embd, cfg.vocab_size,
                                                true, max_pack_elems, opts.pack_q4k_sm70, opts.tiles70_sm70);
@@ -829,8 +866,61 @@ public:
     }
 
     int pick_draft_device(const std::string& draft_gguf, const GgufReader& gm, int tail_dev,
-                          bool host_selector = false) const {
-        if (num_gpus < 2 || tail_dev == 0) return tail_dev;
+                          bool host_selector = false, int preferred_device = -1) const {
+        if (num_gpus <= 2) {
+            if (num_gpus < 2 || tail_dev == 0) return tail_dev;
+        } else {
+            auto dm = GgufReader::open(draft_gguf);
+            const size_t draft_total_bytes = dm.total_tensor_bytes();
+            size_t selector_raw_bytes = 0;
+            size_t selector_bf16_bytes = 0;
+            for (const char* sn : {"selector_predecessor.weight", "selector_successor.weight"}) {
+                if (const auto* ti = dm.find_tensor(sn)) {
+                    selector_raw_bytes += static_cast<size_t>(tensor_payload_bytes(ti->qtype, ti->dims));
+                    if (ti->dims.size() >= 2) {
+                        selector_bf16_bytes += static_cast<size_t>(ti->dims[0] * ti->dims[1] * sizeof(uint16_t));
+                    } else {
+                        selector_bf16_bytes += static_cast<size_t>(tensor_payload_bytes(ti->qtype, ti->dims));
+                    }
+                }
+            }
+            const size_t draft_non_selector =
+                (draft_total_bytes > selector_raw_bytes) ? (draft_total_bytes - selector_raw_bytes) : 0;
+            const size_t draft_bytes = draft_non_selector + (host_selector ? 0 : selector_bf16_bytes);
+            const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
+            const auto* out_ti = gm.find_tensor(out_name);
+            const size_t lm_bytes = out_ti ? static_cast<size_t>(tensor_payload_bytes(out_ti->qtype, out_ti->dims)) : 0;
+            constexpr size_t kWsBytes = 128ull * 1024ull * 1024ull;
+            constexpr size_t kSafety = 512ull * 1024ull * 1024ull;
+            if (preferred_device >= 0 && preferred_device < num_gpus) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaSetDevice(preferred_device) == cudaSuccess &&
+                    cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    const size_t duplicate_head = (preferred_device == tail_dev) ? 0 : lm_bytes;
+                    const size_t need = draft_bytes + kWsBytes + kSafety + duplicate_head;
+                    if (free_b >= need) return preferred_device;
+                }
+                throw std::runtime_error("Planner-selected DFlash-2 device no longer has the required VRAM headroom");
+            }
+            int best_dev = -1;
+            size_t best_remaining = 0;
+            for (int dev = 0; dev < num_gpus; ++dev) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaSetDevice(dev) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) continue;
+                const size_t duplicate_head = (dev == tail_dev) ? 0 : lm_bytes;
+                const size_t need = draft_bytes + kWsBytes + kSafety + duplicate_head;
+                if (free_b < need) continue;
+                const size_t remaining = free_b - need;
+                if (best_dev < 0 || remaining > best_remaining) {
+                    best_dev = dev;
+                    best_remaining = remaining;
+                }
+            }
+            if (best_dev < 0) {
+                throw std::runtime_error("No GPU has enough free VRAM for DFlash-2 after target placement");
+            }
+            return best_dev;
+        }
         const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
         if (env && std::strcmp(env, "tail") == 0) return tail_dev;
         if (env && std::strcmp(env, "0") == 0) return 0;
@@ -961,8 +1051,7 @@ public:
     }
 
 private:
-    std::vector<void*> allocs_dev0_;
-    std::vector<void*> allocs_dev1_;
+    std::vector<void*> allocs_dev_[4];
 };
 
 } // namespace strata::glimmer
