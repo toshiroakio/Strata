@@ -2982,6 +2982,26 @@ struct GlimmerEngine::Impl {
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
+        // Diagnostic only: expose the selected multi-GPU batch route before the first request.
+        if (model.num_gpus > 1 && paged_batch_active) {
+            std::array<int, 4> stage_layer_counts{};
+            for (const auto& layer : model.layers) {
+                if (layer.device >= 0 && layer.device < model.num_gpus) {
+                    ++stage_layer_counts[static_cast<size_t>(layer.device)];
+                }
+            }
+            std::fprintf(stderr,
+                         "[glimmer] multi_gpu_batch: enabled=1 gpus=%d slots=%d transport=%s "
+                         "global_pages=%lld stage_layers=",
+                         model.num_gpus, parallel_slots, p2p_ok ? "peer" : "pinned_host",
+                         static_cast<long long>(total_phys_pages));
+            for (int dev = 0; dev < model.num_gpus; ++dev) {
+                std::fprintf(stderr, "%s%d:%d/%d", dev ? "," : "", dev,
+                             stage_layer_counts[static_cast<size_t>(dev)],
+                             local_global_count[static_cast<size_t>(dev)]);
+            }
+            std::fprintf(stderr, "\n");
+        }
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
         //     gets zero capture/instantiation overhead inside decode_s.
         if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
@@ -7282,7 +7302,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    // Core single-GPU paged forward body used for BOTH paged prefill (T tokens of 1 slot) and batched decode (B slots).
+    // Core paged forward body for both single-slot prefill and multi-slot decode; layer ownership and activation handoff are resolved per GPU below.
     void forward_paged_body(int B, const int32_t* d_sids, const int32_t* d_spos,
                             LogitMode logit_mode, bool capture_taps, bool is_batched_decode) {
         auto& w0 = ws[0];
@@ -8087,7 +8107,7 @@ struct GlimmerEngine::Impl {
             return true;
         }
 
-        // Single-GPU multi-request batched decode (B in 1..64) with Bucketed CUDA Graphs {1, 2, 4, 8, 16, 32, 64}!
+        // Multi-request batched decode (B in 1..64). CUDA Graph capture remains a single-GPU optimization; multi-GPU execution uses the same eager forward body.
         auto& w = ws[0];
         const int B_actual = static_cast<int>(active.size());
         const int B_pad = batch_bucket(B_actual);
@@ -8105,6 +8125,9 @@ struct GlimmerEngine::Impl {
             auto& st = batch_slots_state[static_cast<size_t>(s)];
             std::string perr;
             if (!prepare_slot_pages(s, st.pos, 1, perr)) {
+                std::fprintf(stderr,
+                             "[glimmer] batch decode slot %d page admission failed: %s; cancelling slot\n",
+                             s, perr.empty() ? "unknown page allocation failure" : perr.c_str());
                 // Out of pages: gracefully terminate this slot so others continue safely.
                 BatchSlotStep step;
                 step.slot = s;
