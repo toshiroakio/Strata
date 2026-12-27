@@ -8252,31 +8252,6 @@ struct GlimmerEngine::Impl {
         }
         (void)bidx;
 
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        if (gpu_emb) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
-                cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
-            h_tok_busy = true;
-        } else if (!(flags.stage_pipeline && p2p_ok && model.num_gpus == 4 &&
-                       B_exec >= 8 && (B_exec % 4) == 0 && !has_cpu_ffn && !prof_ops_active)) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.res, h_emb.get(), static_cast<size_t>(B_exec) * static_cast<size_t>(H) * sizeof(float),
-                cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
-            h_emb_busy = true;
-            h_emb_busy_dev = 0;
-        }
-
-        // 2. Execute bucketed CUDA graph (or eager if CPU FFN split / profiling active).
-        const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
         bool ordered_stage_layout = (model.num_gpus == 4 && !model.layers.empty());
         int previous_stage = -1;
         int stage_transitions = 0;
@@ -8298,6 +8273,30 @@ struct GlimmerEngine::Impl {
         const auto stage_plan = make_stage_pipeline_plan(
             flags.stage_pipeline, p2p_ok, model.num_gpus, ordered_stage_layout, B_exec);
         const bool stage_pipeline = stage_plan.enabled && !has_cpu_ffn && !prof_ops_active;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, w.stream));
+        if (gpu_emb) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+            h_tok_busy = true;
+        } else if (!stage_pipeline) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.res, h_emb.get(), static_cast<size_t>(B_exec) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
+
+        // 2. Execute bucketed CUDA graph (or eager if CPU FFN split / profiling active).
+        const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
         auto run_body = [&]() {
             if (stage_pipeline) {
                 if (!stage_pipeline_announced) {
