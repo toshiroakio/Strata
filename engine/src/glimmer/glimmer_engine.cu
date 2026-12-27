@@ -8284,7 +8284,7 @@ struct GlimmerEngine::Impl {
             if (stage_pipeline) {
                 if (!stage_pipeline_announced) {
                     std::fprintf(stderr,
-                                 "[glimmer] stage-pipeline active: p2p=1 stages=4 microbatch_rows=%d rows=%d\\n",
+                                 "[glimmer] stage-pipeline active: p2p=1 stages=4 microbatch_rows=%d rows=%d\n",
                                  stage_plan.microbatch_rows, B_exec);
                     stage_pipeline_announced = true;
                 }
