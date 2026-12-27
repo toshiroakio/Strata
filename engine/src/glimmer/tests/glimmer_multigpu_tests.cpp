@@ -8,6 +8,7 @@
 //      one huge layer, a starved card, refusals, validation, overflow).
 
 #include "glimmer_planner.hpp"
+#include "glimmer_kv_snapshot.hpp"
 
 #include <array>
 #include <cmath>
@@ -466,6 +467,187 @@ void test_distributed_paged_kv_layout() {
           "out-of-range layer owner must be refused");
 }
 
+void test_shared_kv_page_core_snapshot_roundtrip() {
+    SharedKvPageCore core;
+    core.init(12, 3, 8);
+    auto a = core.prepare_write(0, 0, 128);
+    auto b = core.prepare_write(2, 0, 64);
+    CHECK(a.ok && b.ok, "snapshot fixture allocates two slot ranges");
+    int64_t shared_pages = 0;
+    std::string err;
+    CHECK(core.share_prefix(0, 1, 128, shared_pages, err), "snapshot fixture shares a two-page prefix");
+    CHECK(shared_pages == 2, "snapshot fixture shares exactly two pages");
+    std::vector<int32_t> tokens(128);
+    for (int i = 0; i < static_cast<int>(tokens.size()); ++i) tokens[static_cast<size_t>(i)] = i + 17;
+    CHECK(core.publish_radix_prefix(0, tokens.data(), static_cast<int64_t>(tokens.size())) == 2,
+          "snapshot fixture pins two full Radix pages");
+    core.release_from(2, 0, 99);
+    CHECK(core.pending_release_pages == 1, "snapshot fixture retains one page behind a pending GPU fence");
+
+    std::vector<uint8_t> encoded;
+    CHECK(kv_snapshot::encode_shared_kv_page_core(core, encoded, err),
+          "valid allocator metadata encodes to a versioned snapshot");
+    SharedKvPageCore restored;
+    CHECK(kv_snapshot::decode_shared_kv_page_core(encoded.data(), encoded.size(), restored, err),
+          "valid allocator metadata decodes");
+    CHECK(restored.total_pages == core.total_pages &&
+          restored.page_size == core.page_size &&
+          restored.max_slots == core.max_slots &&
+          restored.max_pages_per_slot == core.max_pages_per_slot,
+          "snapshot restores allocator geometry");
+    CHECK(restored.refcount == core.refcount &&
+          restored.free_list == core.free_list &&
+          restored.page_tables == core.page_tables &&
+          restored.active_pages == core.active_pages,
+          "snapshot restores page ownership and slot tables");
+    CHECK(restored.pending_release_pages == 1 &&
+          restored.pending_releases.size() == 1 &&
+          restored.pending_releases[0].fence == 99 &&
+          restored.pending_releases[0].pages.size() == 1,
+          "snapshot preserves deferred release fence state");
+    CHECK(restored.radix_map.size() == 2 && restored.phys_cached == core.phys_cached,
+          "snapshot reconstructs Radix page keys and cache pins");
+    CHECK(restored.complete_release(98) == 0 && restored.pending_release_pages == 1,
+          "restored pending page cannot retire before its completion fence");
+    CHECK(restored.complete_release(99) == 1 && restored.pending_release_pages == 0,
+          "restored pending page retires at the matching completion fence");
+
+    std::vector<uint8_t> corrupted = encoded;
+    if (corrupted.size() > 24) corrupted[24] ^= 0x40u;
+    SharedKvPageCore unchanged;
+    unchanged.init(2, 1, 2);
+    const int64_t old_pages = unchanged.total_pages;
+    CHECK(!kv_snapshot::decode_shared_kv_page_core(corrupted.data(), corrupted.size(), unchanged, err),
+          "checksum mismatch refuses corrupted allocator metadata");
+    CHECK(unchanged.total_pages == old_pages,
+          "failed decode leaves the destination allocator unchanged");
+
+    SharedKvPageCore invalid = core;
+    if (!invalid.free_list.empty()) invalid.free_list.push_back(invalid.free_list.back());
+    std::vector<uint8_t> ignored;
+    CHECK(!kv_snapshot::encode_shared_kv_page_core(invalid, ignored, err),
+          "encoder rejects inconsistent free-list/refcount metadata");
+
+    const std::string path = "glimmer_kv_page_core_snapshot_test.bin";
+    std::remove(path.c_str());
+    CHECK(kv_snapshot::save_shared_kv_page_core_atomic(core, path, err),
+          "allocator metadata snapshot is published through a temporary file and rename");
+    SharedKvPageCore from_file;
+    CHECK(kv_snapshot::load_shared_kv_page_core(path, from_file, err),
+          "allocator metadata snapshot reloads from disk");
+    CHECK(from_file.page_tables == core.page_tables &&
+          from_file.refcount == core.refcount &&
+          from_file.pending_release_pages == core.pending_release_pages,
+          "disk roundtrip preserves slot ownership, references, and pending frees");
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+}
+
+void test_shared_kv_payload_archive_roundtrip() {
+    using namespace kv_snapshot;
+    KvPayloadArchive archive;
+    archive.model_fingerprint = 0x9f4d2a1c77b30011ull;
+    archive.layout_fingerprint = 0x4d1f6b8720aa55c3ull;
+
+    KvPayloadRecord global;
+    global.device = 0;
+    global.layer = 3;
+    global.pool = PayloadPoolKind::GlobalPhysicalPage;
+    global.slot = kNoSlot;
+    global.item_index = 11;
+    global.format = PayloadKvFormat::Q8_0;
+    global.bytes = {0x10, 0x20, 0x30, 0x40, 0x50};
+
+    KvPayloadRecord swa;
+    swa.device = 2;
+    swa.layer = 17;
+    swa.pool = PayloadPoolKind::SwaSlotRingSegment;
+    swa.slot = 5;
+    swa.item_index = 0;
+    swa.format = PayloadKvFormat::Fp16;
+    swa.bytes = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+
+    archive.records = {global, swa};
+    std::vector<uint8_t> encoded;
+    std::string err;
+    CHECK(encode_kv_payload_archive(archive, encoded, err),
+          "global page and SWA payload records encode");
+    KvPayloadArchive restored;
+    CHECK(decode_kv_payload_archive(encoded.data(), encoded.size(), restored, err),
+          "payload archive decodes and verifies both checksums");
+    CHECK(restored.model_fingerprint == archive.model_fingerprint &&
+          restored.layout_fingerprint == archive.layout_fingerprint,
+          "payload archive retains model and layout fingerprints");
+    CHECK(restored.records.size() == 2 &&
+          restored.records[0].device == 0 && restored.records[0].layer == 3 &&
+          restored.records[0].pool == PayloadPoolKind::GlobalPhysicalPage &&
+          restored.records[0].slot == kNoSlot && restored.records[0].item_index == 11 &&
+          restored.records[0].format == PayloadKvFormat::Q8_0 &&
+          restored.records[0].bytes == global.bytes,
+          "global physical-page payload identity and bytes round-trip");
+    CHECK(restored.records.size() == 2 &&
+          restored.records[1].device == 2 && restored.records[1].layer == 17 &&
+          restored.records[1].pool == PayloadPoolKind::SwaSlotRingSegment &&
+          restored.records[1].slot == 5 && restored.records[1].format == PayloadKvFormat::Fp16 &&
+          restored.records[1].bytes == swa.bytes,
+          "per-slot SWA ring payload identity and bytes round-trip");
+
+    std::vector<uint8_t> bad_archive_checksum = encoded;
+    if (!bad_archive_checksum.empty()) bad_archive_checksum.back() ^= 0x01u;
+    KvPayloadArchive unchanged;
+    unchanged.model_fingerprint = 7;
+    CHECK(!decode_kv_payload_archive(
+              bad_archive_checksum.data(), bad_archive_checksum.size(), unchanged, err),
+          "outer archive checksum corruption is rejected");
+
+    // Flip the first payload byte, then recompute the archive checksum. The
+    // envelope is now valid, so rejection specifically exercises the record checksum.
+    std::vector<uint8_t> bad_record_checksum = encoded;
+    constexpr size_t kFirstPayloadOffset = 8 + 4 + 8 + 8 + 8 + 24 + 8 + 8;
+    CHECK(bad_record_checksum.size() > kFirstPayloadOffset,
+          "encoded archive contains a first payload byte");
+    if (bad_record_checksum.size() > kFirstPayloadOffset + 8) {
+        bad_record_checksum[kFirstPayloadOffset] ^= 0x01u;
+        const size_t checksum_offset = bad_record_checksum.size() - 8;
+        const uint64_t repaired_archive_checksum =
+            detail::fnv1a64(bad_record_checksum.data(), checksum_offset);
+        for (int i = 0; i < 8; ++i) {
+            bad_record_checksum[checksum_offset + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((repaired_archive_checksum >> (8 * i)) & 0xffu);
+        }
+        CHECK(!decode_kv_payload_archive(
+                  bad_record_checksum.data(), bad_record_checksum.size(), unchanged, err),
+              "per-record payload checksum corruption is rejected after outer checksum repair");
+    }
+    CHECK(unchanged.model_fingerprint == 7 && unchanged.records.empty(),
+          "failed payload decode leaves the destination archive unchanged");
+
+    KvPayloadArchive duplicate = archive;
+    duplicate.records.push_back(global);
+    std::vector<uint8_t> ignored;
+    CHECK(!encode_kv_payload_archive(duplicate, ignored, err),
+          "duplicate device/layer/pool/slot/item records are rejected");
+
+    KvPayloadArchive invalid = archive;
+    invalid.records[0].slot = 0;
+    CHECK(!encode_kv_payload_archive(invalid, ignored, err),
+          "global page record cannot carry a conversation slot id");
+
+    const std::string path = "glimmer_kv_payload_archive_test.bin";
+    std::remove(path.c_str());
+    CHECK(save_kv_payload_archive_atomic(archive, path, err),
+          "payload archive saves via temporary file and atomic rename");
+    KvPayloadArchive from_file;
+    CHECK(load_kv_payload_archive(path, from_file, err),
+          "payload archive reloads from disk");
+    CHECK(from_file.records.size() == 2 &&
+          from_file.records[0].bytes == global.bytes &&
+          from_file.records[1].bytes == swa.bytes,
+          "payload archive file round-trip retains record data");
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+}
+
 void test_four_v100_8x1m_real_gguf_budget() {
     // Official Meta Muse-Glimmer-1.5-30B INT4-Q4_K GGUF:
     // 15,686,273,440-byte target + 1,883,980,192-byte DFlash-2 file.
@@ -665,6 +847,8 @@ int main() {
     run_test("test_fixed_bytes_tail_overhead", test_fixed_bytes_tail_overhead);
     run_test("test_minimax_vs_bruteforce_sweep", test_minimax_vs_bruteforce_sweep);
     run_test("test_distributed_paged_kv_layout", test_distributed_paged_kv_layout);
+    run_test("test_shared_kv_page_core_snapshot_roundtrip", test_shared_kv_page_core_snapshot_roundtrip);
+    run_test("test_shared_kv_payload_archive_roundtrip", test_shared_kv_payload_archive_roundtrip);
     run_test("test_four_v100_8x1m_real_gguf_budget", test_four_v100_8x1m_real_gguf_budget);
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
