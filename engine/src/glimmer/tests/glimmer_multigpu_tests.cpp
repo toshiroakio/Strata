@@ -425,6 +425,44 @@ void test_fixed_bytes_tail_overhead() {
 // Systematic sweep: many small deterministic cases, comparing the solver's
 // feasibility and minimax value against the brute-force oracle, plus full
 // partition-consistency checks on every successful solve.
+
+void test_distributed_paged_kv_layout() {
+    GlimmerPagedKvLayout layout;
+    std::string err;
+    const std::vector<int> owners = {0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 3};
+    const std::vector<uint8_t> global = {1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+    CHECK(build_glimmer_paged_kv_layout(owners, global, 4, layout, err),
+          "4-GPU contiguous ownership produces a distributed paged-KV layout");
+    CHECK(layout.n_gpus == 4 && layout.n_layers == 12 && layout.n_global_layers == 7,
+          "layout retains GPU/layer/global-layer counts");
+    CHECK(layout.global_layer_idx == std::vector<int>({0, -1, 1, 2, -1, 3, -1, 4, -1, 5, -1, 6}),
+          "global layer indices skip SWA layers without gaps");
+    CHECK(layout.global_owner == std::vector<int>({0, 0, 1, 2, 3, 3, 3}),
+          "global physical page rows are assigned to their layer owner");
+    CHECK(layout.local_global_count == std::array<int, 4>({2, 1, 1, 3}),
+          "per-device global layer counts match owner mapping");
+    CHECK(layout.max_local_global_count == 3,
+          "max per-device global layer count is computed");
+
+    const std::vector<int> unordered = {0, 1, 0, 2};
+    const std::vector<uint8_t> all_global = {1, 1, 1, 1};
+    CHECK(!build_glimmer_paged_kv_layout(unordered, all_global, 3, layout, err),
+          "non-contiguous/reordered layer ownership must be refused");
+    CHECK(has_substring(err, "monotonically ordered"),
+          "reordered owner refusal reports the violated invariant");
+
+    const std::vector<int> missing_gpu = {0, 0, 2, 2};
+    CHECK(!build_glimmer_paged_kv_layout(missing_gpu, all_global, 3, layout, err),
+          "a requested GPU with no owned layers must be refused");
+    CHECK(has_substring(err, "every active GPU"),
+          "empty GPU refusal reports the violated invariant");
+
+    const std::vector<int> bad_owner = {0, 4};
+    const std::vector<uint8_t> two_global = {1, 1};
+    CHECK(!build_glimmer_paged_kv_layout(bad_owner, two_global, 4, layout, err),
+          "out-of-range layer owner must be refused");
+}
+
 void test_four_v100_8x1m_real_gguf_budget() {
     // Official Meta Muse-Glimmer-1.5-30B INT4-Q4_K GGUF:
     // 15,686,273,440-byte target + 1,883,980,192-byte DFlash-2 file.
@@ -623,6 +661,7 @@ int main() {
     run_test("test_n_gpus_equals_n_layers", test_n_gpus_equals_n_layers);
     run_test("test_fixed_bytes_tail_overhead", test_fixed_bytes_tail_overhead);
     run_test("test_minimax_vs_bruteforce_sweep", test_minimax_vs_bruteforce_sweep);
+    run_test("test_distributed_paged_kv_layout", test_distributed_paged_kv_layout);
     run_test("test_four_v100_8x1m_real_gguf_budget", test_four_v100_8x1m_real_gguf_budget);
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
