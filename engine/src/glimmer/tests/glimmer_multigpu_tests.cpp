@@ -451,6 +451,8 @@ void test_distributed_paged_kv_layout() {
           "non-contiguous/reordered layer ownership must be refused");
     CHECK(has_substring(err, "monotonically ordered"),
           "reordered owner refusal reports the violated invariant");
+    CHECK(layout.n_gpus == 0 && layout.global_owner.empty(),
+          "refused layout does not leak a partial owner map");
 
     const std::vector<int> missing_gpu = {0, 0, 2, 2};
     CHECK(!build_glimmer_paged_kv_layout(missing_gpu, all_global, 3, layout, err),
