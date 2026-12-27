@@ -5058,7 +5058,8 @@ int main(int argc, char** argv) {
     try {
         int dev_count = 0;
         const cudaError_t err = cudaGetDeviceCount(&dev_count);
-        if (err == cudaErrorNoDevice || (err == cudaSuccess && dev_count <= 0)) {
+        if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver ||
+            (err == cudaSuccess && dev_count <= 0)) {
             std::fprintf(stderr, "SKIP: glimmer_unit_tests requires a CUDA GPU\n");
             return 77;
         }
