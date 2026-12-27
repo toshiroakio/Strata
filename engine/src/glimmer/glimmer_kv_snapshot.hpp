@@ -582,10 +582,10 @@ struct Writer {
 
 inline bool validate(const KvPayloadArchive& archive, std::string& err) {
     if (archive.model_fingerprint == 0 || archive.layout_fingerprint == 0) {
-        return fail(err, "kv payload archive: missing model/layout fingerprint");
+        return detail::fail(err, "kv payload archive: missing model/layout fingerprint");
     }
     if (archive.records.size() > kMaxPayloadRecords) {
-        return fail(err, "kv payload archive: too many payload records");
+        return detail::fail(err, "kv payload archive: too many payload records");
     }
     std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> seen;
     uint64_t total = 0;
@@ -597,29 +597,29 @@ inline bool validate(const KvPayloadArchive& archive, std::string& err) {
              pool != static_cast<uint32_t>(PayloadPoolKind::SwaSlotRingSegment)) ||
             format < static_cast<uint32_t>(PayloadKvFormat::Fp16) ||
             format > static_cast<uint32_t>(PayloadKvFormat::NvFp4)) {
-            return fail(err, "kv payload archive: invalid device/layer/pool/format key");
+            return detail::fail(err, "kv payload archive: invalid device/layer/pool/format key");
         }
         if ((rec.pool == PayloadPoolKind::GlobalPhysicalPage && rec.slot != kNoSlot) ||
             (rec.pool == PayloadPoolKind::SwaSlotRingSegment && rec.slot == kNoSlot)) {
-            return fail(err, "kv payload archive: invalid slot sentinel for pool kind");
+            return detail::fail(err, "kv payload archive: invalid slot sentinel for pool kind");
         }
         if (rec.bytes.empty() ||
             static_cast<uint64_t>(rec.bytes.size()) > kMaxPayloadRecordBytes) {
-            return fail(err, "kv payload archive: empty or oversized payload record");
+            return detail::fail(err, "kv payload archive: empty or oversized payload record");
         }
         const auto key = std::make_tuple(rec.device, rec.layer, pool, rec.slot, rec.item_index);
         if (!seen.insert(key).second) {
-            return fail(err, "kv payload archive: duplicate device/layer/pool/slot/item record");
+            return detail::fail(err, "kv payload archive: duplicate device/layer/pool/slot/item record");
         }
         if (static_cast<uint64_t>(rec.bytes.size()) > kMaxPayloadArchiveBytes - total) {
-            return fail(err, "kv payload archive: total payload size exceeds limit");
+            return detail::fail(err, "kv payload archive: total payload size exceeds limit");
         }
         total += static_cast<uint64_t>(rec.bytes.size());
     }
     return true;
 }
 
-inline bool read_bytes(Reader& r, size_t n, std::vector<uint8_t>& out) {
+inline bool read_bytes(detail::Reader& r, size_t n, std::vector<uint8_t>& out) {
     if (n > r.size - r.pos) return false;
     out.assign(r.data + r.pos, r.data + r.pos + n);
     r.pos += n;
