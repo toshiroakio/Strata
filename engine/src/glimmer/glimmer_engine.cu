@@ -3095,7 +3095,7 @@ struct GlimmerEngine::Impl {
         volta_table_guard.active = false;
         set_glimmer_startup_phase("startup complete");
     } catch (const std::bad_alloc&) {
-        std::fprintf(stderr, "[glimmer] std::bad_alloc during startup phase: %s\\n",
+        std::fprintf(stderr, "[glimmer] std::bad_alloc during startup phase: %s\n",
                      g_glimmer_startup_phase ? g_glimmer_startup_phase : "unknown");
         throw;
     }
