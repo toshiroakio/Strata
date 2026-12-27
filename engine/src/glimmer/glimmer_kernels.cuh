@@ -8184,7 +8184,7 @@ __global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_splitk(
 }
 
 template <KvCacheFmt FMT, bool IS_SWA>
-inline void dispatch_paged_batched_decode_splitk(
+inline bool dispatch_paged_batched_decode_splitk(
     const float* q, const void* cache_k, const void* cache_v,
     float* part_o, float* part_m, float* part_l,
     const int* d_slot_ids, const int* d_slot_pos, const int* d_page_tables,
@@ -8194,6 +8194,7 @@ inline void dispatch_paged_batched_decode_splitk(
     k_gqa_paged_batched_decode_splitk<FMT, IS_SWA><<<grid, 256, 0, stream>>>(
         q, cache_k, cache_v, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables,
         max_pages_per_slot, page_size, n_head, n_kv, head_dim, sw_win, swa_cap, scale, splits);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 // General warp-parallel batched paged decode fallback (for any n_head / n_kv ratio, head_dim == 128).
@@ -8438,40 +8439,54 @@ inline bool launch_gqa_paged_batched_decode_volta_splitk(
     const int* d_slot_ids, const int* d_slot_pos, const int* d_page_tables,
     int max_pages_per_slot, int page_size, int B, int n_head, int n_kv, int head_dim,
     int sw_win, int swa_cap, float scale, cudaStream_t stream) {
-    if (B <= 0 || n_head != 32 || n_kv != 2 || head_dim != 128 ||
+    if (!q || !cache_k || !cache_v || !out || !d_slot_ids || !d_slot_pos ||
+        B <= 0 || n_head != 32 || n_kv != 2 || head_dim != 128 ||
+        page_size <= 0 || max_pages_per_slot <= 0 ||
         part_o == nullptr || part_m == nullptr || part_l == nullptr) return false;
     constexpr int splits = 32;
     const size_t need_ml = static_cast<size_t>(B) * n_head * splits;
     const size_t need_o = need_ml * head_dim;
     if (need_ml > part_ml_cap || need_o > part_o_floats) return false;
+    const bool is_swa = (swa_cap > 0);
+    if (!is_swa && d_page_tables == nullptr) return false;
+    bool launched = false;
 #define GLIMMER_LAUNCH_PAGED_V70(FMT, SWA) \
     detail::dispatch_paged_batched_decode_splitk<KvCacheFmt::FMT, SWA>( \
         q, cache_k, cache_v, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, \
         max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, splits, stream)
-    const bool is_swa = (swa_cap > 0);
     switch (fmt) {
         case KvCacheFmt::Fp16:
-            if (is_swa) GLIMMER_LAUNCH_PAGED_V70(Fp16, true); else GLIMMER_LAUNCH_PAGED_V70(Fp16, false); break;
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Fp16, true) : GLIMMER_LAUNCH_PAGED_V70(Fp16, false);
+            break;
         case KvCacheFmt::Q8_0:
-            if (is_swa) GLIMMER_LAUNCH_PAGED_V70(Q8_0, true); else GLIMMER_LAUNCH_PAGED_V70(Q8_0, false); break;
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q8_0, true) : GLIMMER_LAUNCH_PAGED_V70(Q8_0, false);
+            break;
         case KvCacheFmt::Q5_0:
-            if (is_swa) GLIMMER_LAUNCH_PAGED_V70(Q5_0, true); else GLIMMER_LAUNCH_PAGED_V70(Q5_0, false); break;
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q5_0, true) : GLIMMER_LAUNCH_PAGED_V70(Q5_0, false);
+            break;
         case KvCacheFmt::Q4_0:
-            if (is_swa) GLIMMER_LAUNCH_PAGED_V70(Q4_0, true); else GLIMMER_LAUNCH_PAGED_V70(Q4_0, false); break;
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q4_0, true) : GLIMMER_LAUNCH_PAGED_V70(Q4_0, false);
+            break;
         case KvCacheFmt::Q4_1:
-            if (is_swa) GLIMMER_LAUNCH_PAGED_V70(Q4_1, true); else GLIMMER_LAUNCH_PAGED_V70(Q4_1, false); break;
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q4_1, true) : GLIMMER_LAUNCH_PAGED_V70(Q4_1, false);
+            break;
         case KvCacheFmt::NvFp4:
-            if (is_swa) GLIMMER_LAUNCH_PAGED_V70(NvFp4, true); else GLIMMER_LAUNCH_PAGED_V70(NvFp4, false); break;
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(NvFp4, true) : GLIMMER_LAUNCH_PAGED_V70(NvFp4, false);
+            break;
+        default:
+            return false;
     }
 #undef GLIMMER_LAUNCH_PAGED_V70
+    if (!launched) return false;
     launch_gqa_split_reduce(part_o, part_m, part_l, out, B, n_head, head_dim, splits, splits, stream);
+    if (cudaGetLastError() != cudaSuccess) return false;
     if (attn_gate != nullptr) {
         const size_t count = static_cast<size_t>(B) * n_head * head_dim;
         k_apply_paged_attention_gate<<<static_cast<unsigned>((count + 255u) / 256u), 256, 0, stream>>>(out, attn_gate, count);
+        if (cudaGetLastError() != cudaSuccess) return false;
     }
     return true;
 }
-
 // ============================================================================
 // Wave-3A Optimization Kernels:
 //   A) Fused RMSNorm -> Q8_1 and Residual + RMSNorm(post) + RMSNorm(pre) -> Q8_1
