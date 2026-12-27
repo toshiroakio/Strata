@@ -8,6 +8,7 @@
 //      one huge layer, a starved card, refusals, validation, overflow).
 
 #include "glimmer_planner.hpp"
+#include "glimmer_kv_snapshot.hpp"
 
 #include <array>
 #include <cmath>
@@ -466,6 +467,82 @@ void test_distributed_paged_kv_layout() {
           "out-of-range layer owner must be refused");
 }
 
+void test_shared_kv_page_core_snapshot_roundtrip() {
+    SharedKvPageCore core;
+    core.init(12, 3, 8);
+    auto a = core.prepare_write(0, 0, 128);
+    auto b = core.prepare_write(2, 0, 64);
+    CHECK(a.ok && b.ok, "snapshot fixture allocates two slot ranges");
+    int64_t shared_pages = 0;
+    std::string err;
+    CHECK(core.share_prefix(0, 1, 128, shared_pages, err), "snapshot fixture shares a two-page prefix");
+    CHECK(shared_pages == 2, "snapshot fixture shares exactly two pages");
+    std::vector<int32_t> tokens(128);
+    for (int i = 0; i < static_cast<int>(tokens.size()); ++i) tokens[static_cast<size_t>(i)] = i + 17;
+    CHECK(core.publish_radix_prefix(0, tokens.data(), static_cast<int64_t>(tokens.size())) == 2,
+          "snapshot fixture pins two full Radix pages");
+    core.release_from(2, 0, 99);
+    CHECK(core.pending_release_pages == 1, "snapshot fixture retains one page behind a pending GPU fence");
+
+    std::vector<uint8_t> encoded;
+    CHECK(kv_snapshot::encode_shared_kv_page_core(core, encoded, err),
+          "valid allocator metadata encodes to a versioned snapshot");
+    SharedKvPageCore restored;
+    CHECK(kv_snapshot::decode_shared_kv_page_core(encoded.data(), encoded.size(), restored, err),
+          "valid allocator metadata decodes");
+    CHECK(restored.total_pages == core.total_pages &&
+          restored.page_size == core.page_size &&
+          restored.max_slots == core.max_slots &&
+          restored.max_pages_per_slot == core.max_pages_per_slot,
+          "snapshot restores allocator geometry");
+    CHECK(restored.refcount == core.refcount &&
+          restored.free_list == core.free_list &&
+          restored.page_tables == core.page_tables &&
+          restored.active_pages == core.active_pages,
+          "snapshot restores page ownership and slot tables");
+    CHECK(restored.pending_release_pages == 1 &&
+          restored.pending_releases.size() == 1 &&
+          restored.pending_releases[0].fence == 99 &&
+          restored.pending_releases[0].pages.size() == 1,
+          "snapshot preserves deferred release fence state");
+    CHECK(restored.radix_map.size() == 2 && restored.phys_cached == core.phys_cached,
+          "snapshot reconstructs Radix page keys and cache pins");
+    CHECK(restored.complete_release(98) == 0 && restored.pending_release_pages == 1,
+          "restored pending page cannot retire before its completion fence");
+    CHECK(restored.complete_release(99) == 1 && restored.pending_release_pages == 0,
+          "restored pending page retires at the matching completion fence");
+
+    std::vector<uint8_t> corrupted = encoded;
+    if (corrupted.size() > 24) corrupted[24] ^= 0x40u;
+    SharedKvPageCore unchanged;
+    unchanged.init(2, 1, 2);
+    const int64_t old_pages = unchanged.total_pages;
+    CHECK(!kv_snapshot::decode_shared_kv_page_core(corrupted.data(), corrupted.size(), unchanged, err),
+          "checksum mismatch refuses corrupted allocator metadata");
+    CHECK(unchanged.total_pages == old_pages,
+          "failed decode leaves the destination allocator unchanged");
+
+    SharedKvPageCore invalid = core;
+    if (!invalid.free_list.empty()) invalid.free_list.push_back(invalid.free_list.back());
+    std::vector<uint8_t> ignored;
+    CHECK(!kv_snapshot::encode_shared_kv_page_core(invalid, ignored, err),
+          "encoder rejects inconsistent free-list/refcount metadata");
+
+    const std::string path = "glimmer_kv_page_core_snapshot_test.bin";
+    std::remove(path.c_str());
+    CHECK(kv_snapshot::save_shared_kv_page_core_atomic(core, path, err),
+          "allocator metadata snapshot is published through a temporary file and rename");
+    SharedKvPageCore from_file;
+    CHECK(kv_snapshot::load_shared_kv_page_core(path, from_file, err),
+          "allocator metadata snapshot reloads from disk");
+    CHECK(from_file.page_tables == core.page_tables &&
+          from_file.refcount == core.refcount &&
+          from_file.pending_release_pages == core.pending_release_pages,
+          "disk roundtrip preserves slot ownership, references, and pending frees");
+    std::remove(path.c_str());
+    std::remove((path + ".tmp").c_str());
+}
+
 void test_four_v100_8x1m_real_gguf_budget() {
     // Official Meta Muse-Glimmer-1.5-30B INT4-Q4_K GGUF:
     // 15,686,273,440-byte target + 1,883,980,192-byte DFlash-2 file.
@@ -665,6 +742,7 @@ int main() {
     run_test("test_fixed_bytes_tail_overhead", test_fixed_bytes_tail_overhead);
     run_test("test_minimax_vs_bruteforce_sweep", test_minimax_vs_bruteforce_sweep);
     run_test("test_distributed_paged_kv_layout", test_distributed_paged_kv_layout);
+    run_test("test_shared_kv_page_core_snapshot_roundtrip", test_shared_kv_page_core_snapshot_roundtrip);
     run_test("test_four_v100_8x1m_real_gguf_budget", test_four_v100_8x1m_real_gguf_budget);
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
