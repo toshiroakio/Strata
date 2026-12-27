@@ -188,6 +188,7 @@ void test_defaults() {
     assert(!f.batch_sync_consolidate);
     assert(!f.volta_paged_splitk);
     assert(!f.stage_pipeline);
+    assert(!f.stage_graphs);
     assert(!f.vision_gpu_fast);
     assert(!f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Off);
@@ -233,6 +234,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "ON"},
+        {"GLIMMER_EXPERIMENTAL_STAGE_GRAPHS", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
         {"GLIMMER_PACK_Q4K", "false"},
@@ -275,6 +277,7 @@ void test_all_env_vars_parsed() {
     assert(f.batch_sync_consolidate);
     assert(f.volta_paged_splitk);
     assert(f.stage_pipeline);
+    assert(f.stage_graphs);
     assert(f.vision_gpu_fast);
     assert(f.vision_gpu_resident);
     assert(f.vision_fast_mode() == VisionFastMode::Resident);
@@ -454,6 +457,38 @@ void test_stage_pipeline_plan() {
     assert(!make_stage_pipeline_plan(true, true, 4, true, 68).enabled);
 }
 
+void test_stage_pipeline_host_bank_state() {
+    using strata::glimmer::StagePipelineHostBankState;
+    StagePipelineHostBankState banks;
+
+    const auto first = banks.acquire();
+    assert(first.bank == 0 && first.wait_bank == -1 && first.overlap_bank == -1);
+    assert(banks.mark_submitted(first.bank));
+    assert(!banks.mark_submitted(first.bank));
+
+    const auto second = banks.acquire();
+    assert(second.bank == 1 && second.wait_bank == -1 && second.overlap_bank == 0);
+    assert(banks.mark_submitted(second.bank));
+
+    // The third prepare reuses bank 0 only after its own H2D fence; bank 1
+    // remains in flight, so preparing bank 0 can overlap the previous batch.
+    const auto third = banks.acquire();
+    assert(third.bank == 0 && third.wait_bank == 0 && third.overlap_bank == 1);
+    assert(!banks.mark_completed(1));
+    assert(banks.mark_completed(third.wait_bank));
+    assert(banks.mark_submitted(third.bank));
+
+    const auto fourth = banks.acquire();
+    assert(fourth.bank == 1 && fourth.wait_bank == 1 && fourth.overlap_bank == 0);
+    assert(banks.mark_completed(fourth.wait_bank));
+    assert(banks.mark_completed(fourth.overlap_bank));
+    assert(!banks.in_flight(0) && !banks.in_flight(1));
+
+    banks.reset();
+    assert(banks.next_bank() == 0 && !banks.in_flight(0) && !banks.in_flight(1));
+    assert(!banks.mark_completed(-1) && !banks.mark_submitted(2));
+}
+
 void test_from_process_env_smoke() {
     const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_process_env();
     assert(f.kv_splits_t1 >= 1 && f.kv_splits_t1 <= GlimmerRuntimeFlags::kMaxKvSplits);
@@ -471,6 +506,7 @@ int main() {
     test_bad_bool_words_and_vision_modes();
     test_normalize_clamping();
     test_stage_pipeline_plan();
+    test_stage_pipeline_host_bank_state();
     test_legacy_presence_flags();
     test_prefill_mxfp8_tristate();
     test_sm86_tristate_and_int8_prefill();
