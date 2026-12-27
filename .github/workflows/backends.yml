@@ -125,9 +125,13 @@ jobs:
             -DCMAKE_CUDA_STANDARD=20 -DCMAKE_CUDA_STANDARD_REQUIRED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata-glimmer and host tests
-        run: cmake --build build --target strata-glimmer glimmer_multigpu_tests -j "$(nproc)"
-      - name: Run glimmer host tests
+        run: cmake --build build --target strata-glimmer glimmer_multigpu_tests glimmer_runtime_flags_tests glimmer_unit_tests --parallel 2
+      - name: Run Glimmer multi-GPU host tests
         run: ./build/glimmer_multigpu_tests
+      - name: Run Glimmer runtime flag host tests
+        run: ./build/glimmer_runtime_flags_tests
+      - name: Run Glimmer CUDA unit-test smoke (skips without a GPU)
+        run: ctest --test-dir build -R glimmer_unit_tests --output-on-failure
       - name: Cache statistics
         run: ccache -s | head -8
 

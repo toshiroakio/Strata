@@ -1,6 +1,7 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --info, --jobs, --bench-batch, --serve (C1-C64), and --serve-stdio runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#include <new>
 #include "glimmer_gguf.hpp"
 #include "glimmer_protocol.hpp"
 
@@ -1543,6 +1544,7 @@ void print_usage() {
 } // namespace
 
 int main(int argc, char** argv) {
+    bool engine_startup_in_progress = false;
     try {
         bool serve_line_proto = false;
         bool serve_stdio = false;
@@ -1754,7 +1756,9 @@ int main(int argc, char** argv) {
             }
         }
 
+        engine_startup_in_progress = true;
         GlimmerEngine engine(opts);
+        engine_startup_in_progress = false;
         for (int d = 0; d < opts.gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
@@ -1883,6 +1887,15 @@ int main(int argc, char** argv) {
         for (int32_t id : gen) std::printf(" %d", id);
         std::printf("\n");
         return 0;
+    } catch (const std::bad_alloc&) {
+        if (engine_startup_in_progress) {
+            std::cerr << "FAIL [glimmer] host allocation failed during engine startup; "
+                         "the failing allocation site is not identified. Check host RAM/commit "
+                         "and startup model/KV workspace requirements.\n";
+        } else {
+            std::cerr << "FAIL [glimmer] host allocation failed.\n";
+        }
+        return 1;
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << "\n";
         return 1;

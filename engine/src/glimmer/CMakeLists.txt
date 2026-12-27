@@ -526,6 +526,20 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME glimmer_multigpu_tests COMMAND glimmer_multigpu_tests)
 endif()
 
+if(STRATA_BUILD_TESTS)
+  # Pure host test for runtime flag defaults/parsing. Keep it independent of CUDA,
+  # so opt-in defaults are checked as part of the backend compile workflow.
+  add_executable(glimmer_runtime_flags_tests
+    ${_glimmer_engine_root}/tests/glimmer_runtime_flags_test.cpp
+  )
+  target_include_directories(glimmer_runtime_flags_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_runtime_flags_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_runtime_flags_tests COMMAND glimmer_runtime_flags_tests)
+endif()
+
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
