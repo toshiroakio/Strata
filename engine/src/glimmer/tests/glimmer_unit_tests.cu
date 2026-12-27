@@ -35,6 +35,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -4421,6 +4422,154 @@ static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_kvq_tc_split_s1_parity (Q5_0/Q4_0 linear+pow2+compact SWA rings)\n");
 }
 
+__global__ void k_stage_pipeline_test_seed(uint32_t* value, uint32_t seed) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *value = seed;
+}
+
+__global__ void k_stage_pipeline_test_increment(uint32_t* value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *value += 1u;
+}
+
+static void test_stage_pipeline_p2p_event_order() {
+    int device_count = 0;
+    GLIMMER_CUDA_CHECK(cudaGetDeviceCount(&device_count));
+    if (device_count < 4) {
+        std::printf("[SKIP] test_stage_pipeline_p2p_event_order (requires 4 visible CUDA devices)\\n");
+        return;
+    }
+    for (int src = 0; src < 4; ++src) {
+        for (int dst = 0; dst < 4; ++dst) {
+            if (src == dst) continue;
+            int can_peer = 0;
+            GLIMMER_CUDA_CHECK(cudaDeviceCanAccessPeer(&can_peer, src, dst));
+            if (!can_peer) {
+                std::printf("[SKIP] test_stage_pipeline_p2p_event_order (no P2P access %d -> %d)\\n",
+                            src, dst);
+                return;
+            }
+        }
+    }
+
+    struct DeviceState {
+        DeviceBuf<uint32_t> payload;
+        cudaStream_t stream = nullptr;
+    };
+    std::array<DeviceState, 4> devices{};
+    std::array<cudaEvent_t, 3> stage_ready{};
+    std::array<cudaEvent_t, 3> copy_done{};
+    struct Cleanup {
+        std::array<DeviceState, 4>& devices;
+        std::array<cudaEvent_t, 3>& stage_ready;
+        std::array<cudaEvent_t, 3>& copy_done;
+        ~Cleanup() {
+            for (int d = 0; d < 4; ++d) {
+                (void)cudaSetDevice(d);
+                if (devices[static_cast<size_t>(d)].stream) {
+                    (void)cudaStreamSynchronize(devices[static_cast<size_t>(d)].stream);
+                }
+                if (d < 3 && stage_ready[static_cast<size_t>(d)]) {
+                    (void)cudaEventDestroy(stage_ready[static_cast<size_t>(d)]);
+                }
+                if (d > 0 && copy_done[static_cast<size_t>(d - 1)]) {
+                    (void)cudaEventDestroy(copy_done[static_cast<size_t>(d - 1)]);
+                }
+                devices[static_cast<size_t>(d)].payload.reset();
+                if (devices[static_cast<size_t>(d)].stream) {
+                    (void)cudaStreamDestroy(devices[static_cast<size_t>(d)].stream);
+                }
+            }
+        }
+    } cleanup{devices, stage_ready, copy_done};
+
+    // Mirror the production handoff: source-ready event on the source GPU,
+    // copy-complete event on the destination GPU, and source wait before reuse.
+    for (int d = 0; d < 4; ++d) {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+        devices[static_cast<size_t>(d)].payload = DeviceBuf<uint32_t>(1);
+        GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(
+            &devices[static_cast<size_t>(d)].stream, cudaStreamNonBlocking));
+        if (d < 3) {
+            GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(
+                &stage_ready[static_cast<size_t>(d)], cudaEventDisableTiming));
+        }
+        if (d > 0) {
+            GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(
+                &copy_done[static_cast<size_t>(d - 1)], cudaEventDisableTiming));
+        }
+    }
+    for (int src = 0; src < 4; ++src) {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(src));
+        for (int dst = 0; dst < 4; ++dst) {
+            if (src == dst) continue;
+            const cudaError_t e = cudaDeviceEnablePeerAccess(dst, 0);
+            if (e == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            else GLIMMER_CUDA_CHECK(e);
+        }
+    }
+
+    constexpr int kMicrobatches = 8;
+    for (int mb = 0; mb < kMicrobatches; ++mb) {
+        // Reuse fences: each source stream waits until its previous downstream
+        // P2P read has completed before the source payload is overwritten.
+        for (int src = 0; src < 3; ++src) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(src));
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(
+                devices[static_cast<size_t>(src)].stream,
+                copy_done[static_cast<size_t>(src)], 0));
+        }
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        auto s0 = devices[0].stream;
+        k_stage_pipeline_test_seed<<<1, 1, 0, s0>>>(devices[0].payload.ptr,
+                                                   static_cast<uint32_t>(mb + 1));
+        k_stage_pipeline_test_increment<<<1, 1, 0, s0>>>(devices[0].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[0], s0));
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        auto s1 = devices[1].stream;
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(s1, stage_ready[0], 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
+            devices[1].payload.ptr, 1, devices[0].payload.ptr, 0,
+            sizeof(uint32_t), s1));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[0], s1));
+        k_stage_pipeline_test_increment<<<1, 1, 0, s1>>>(devices[1].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[1], s1));
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(2));
+        auto s2 = devices[2].stream;
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(s2, stage_ready[1], 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
+            devices[2].payload.ptr, 2, devices[1].payload.ptr, 1,
+            sizeof(uint32_t), s2));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[1], s2));
+        k_stage_pipeline_test_increment<<<1, 1, 0, s2>>>(devices[2].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[2], s2));
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(3));
+        auto s3 = devices[3].stream;
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(s3, stage_ready[2], 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
+            devices[3].payload.ptr, 3, devices[2].payload.ptr, 2,
+            sizeof(uint32_t), s3));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[2], s3));
+        k_stage_pipeline_test_increment<<<1, 1, 0, s3>>>(devices[3].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+    }
+
+    GLIMMER_CUDA_CHECK(cudaSetDevice(3));
+    uint32_t got = 0;
+    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+        &got, devices[3].payload.ptr, sizeof(got),
+        cudaMemcpyDeviceToHost, devices[3].stream));
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(devices[3].stream));
+    CHECK_EQ(got, static_cast<uint32_t>(kMicrobatches + 4),
+             "four-stage P2P pipeline lost or reordered a microbatch");
+    std::printf("[PASS] test_stage_pipeline_p2p_event_order (4 GPUs, 8 microbatches, source reuse fences)\\n");
+}
+
 static void test_volta_paged_splitk_parity(const cudaDeviceProp& prop) {
     if (prop.major != 7) {
         std::printf("[SKIP] test_volta_paged_splitk_parity (requires sm_70/75, got sm_%d%d)\n",
@@ -5100,6 +5249,7 @@ int main(int argc, char** argv) {
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_volta_paged_splitk_parity", [&]() { test_volta_paged_splitk_parity(prop); });
+        run_if("test_stage_pipeline_p2p_event_order", [&]() { test_stage_pipeline_p2p_event_order(); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
 
