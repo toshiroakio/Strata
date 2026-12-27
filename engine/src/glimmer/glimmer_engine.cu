@@ -73,6 +73,12 @@ namespace strata::glimmer {
 
 namespace {
 
+thread_local const char* g_glimmer_startup_phase = "Impl initializer";
+
+inline void set_glimmer_startup_phase(const char* phase) noexcept {
+    g_glimmer_startup_phase = phase;
+}
+
 inline double now_sec() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
@@ -1808,7 +1814,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    explicit Impl(const GlimmerEngineOptions& opts)
+    explicit Impl(const GlimmerEngineOptions& opts) try
         : options(opts),
           flags(GlimmerRuntimeFlags::from_process_env()),
           max_ctx(std::max(64, opts.max_context)),
@@ -1857,6 +1863,7 @@ struct GlimmerEngine::Impl {
         use_ze_spec = flags.ze_spec();
         tc16_bm_mode = flags.tc16_bm_mode;
 
+        set_glimmer_startup_phase("device probe and placement planning");
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
         int dev_count = 0;
         GLIMMER_CUDA_CHECK(cudaGetDeviceCount(&dev_count));
@@ -2042,6 +2049,7 @@ struct GlimmerEngine::Impl {
                                        ? opts.split_layer
                                        : ((opts.gpus == 2) ? plan.split_layer : 0);
 
+        set_glimmer_startup_phase("optional mmproj/vision load");
         // 3. Load optional CPU vision encoder & image caches.
         if (opts.image_cache_mib > 0) {
             image_cache.budget = static_cast<size_t>(opts.image_cache_mib) * 1024ULL * 1024ULL;
@@ -2076,6 +2084,7 @@ struct GlimmerEngine::Impl {
 
         load_opts.pack_q4k_sm70 = volta_pack_q4k;
         load_opts.tiles70_sm70 = volta_tiles70;
+        set_glimmer_startup_phase("target and DFlash GGUF weight load");
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
 
@@ -2313,6 +2322,7 @@ struct GlimmerEngine::Impl {
             h_stage_spos.alloc(static_cast<size_t>(kMaxChunk));
         }
 
+        set_glimmer_startup_phase("GPU workspaces and distributed KV allocation");
         // 9. Allocate per-device workspaces, 32 MiB double-buffered tile unpack pool, and KV caches.
         struct VoltaTableRollbackGuard {
             DeviceWorkspace* ws_arr = nullptr;
@@ -2852,6 +2862,7 @@ struct GlimmerEngine::Impl {
             kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
         }
 
+        set_glimmer_startup_phase("host pinned I/O buffers and embedding registration");
         // 10. Host pinned I/O buffers & zero-copy host-mapped embedding registration.
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         h_emb.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
@@ -3003,6 +3014,7 @@ struct GlimmerEngine::Impl {
             }
             std::fprintf(stderr, "\n");
         }
+        set_glimmer_startup_phase("CUDA graph and speculative-loop initialization");
         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
         //     gets zero capture/instantiation overhead inside decode_s.
         if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
@@ -3081,6 +3093,11 @@ struct GlimmerEngine::Impl {
         // 12b. Ada sm_89 init-time solo CUDA Graph pre-capture (zero first-request capture tax!).
         prewarm_solo_graphs_ada();
         volta_table_guard.active = false;
+        set_glimmer_startup_phase("startup complete");
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[glimmer] std::bad_alloc during startup phase: %s\\n",
+                     g_glimmer_startup_phase ? g_glimmer_startup_phase : "unknown");
+        throw;
     }
 
     ~Impl() {
