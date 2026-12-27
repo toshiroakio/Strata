@@ -1460,6 +1460,9 @@ struct GlimmerEngine::Impl {
     bool paged_batch_active = false;
     int n_global_layers = 0;
     std::vector<int> global_layer_idx; // [n_layers] -> 0..n_global_layers-1 or -1 for SWA
+    std::vector<int> global_owner;     // [n_global_layers] -> owning GPU
+    std::array<int, 4> local_global_count{};
+    int max_local_global_count = 0;
     int batch_prefill_chunk = 256;
     int batch_swa_cap = 2304;
     int max_pages_per_slot = 0;
@@ -2220,14 +2223,24 @@ struct GlimmerEngine::Impl {
                                       draft_kv_alloc_cap, draft_kv_ring_cap);
         }
 
-        // Classify global vs SWA layers.
-        global_layer_idx.assign(static_cast<size_t>(cfg.n_layers), -1);
-        n_global_layers = 0;
+        // Build one validated owner map for every distributed paged-KV consumer.
+        std::vector<int> layer_devices(static_cast<size_t>(cfg.n_layers), -1);
+        std::vector<uint8_t> is_global_layer(static_cast<size_t>(cfg.n_layers), 0u);
         for (int l = 0; l < cfg.n_layers; ++l) {
-            if (cfg.sw_pattern[l] == 0) {
-                global_layer_idx[static_cast<size_t>(l)] = n_global_layers++;
-            }
+            layer_devices[static_cast<size_t>(l)] = model.layers[static_cast<size_t>(l)].device;
+            is_global_layer[static_cast<size_t>(l)] = (cfg.sw_pattern[static_cast<size_t>(l)] == 0) ? 1u : 0u;
         }
+        GlimmerPagedKvLayout paged_layout;
+        std::string paged_layout_error;
+        if (!build_glimmer_paged_kv_layout(
+                layer_devices, is_global_layer, model.num_gpus, paged_layout, paged_layout_error)) {
+            throw std::runtime_error(paged_layout_error);
+        }
+        n_global_layers = paged_layout.n_global_layers;
+        global_layer_idx = std::move(paged_layout.global_layer_idx);
+        global_owner = std::move(paged_layout.global_owner);
+        local_global_count = paged_layout.local_global_count;
+        max_local_global_count = paged_layout.max_local_global_count;
 
         paged_batch_active = (parallel_slots > 1);
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
@@ -2594,25 +2607,7 @@ struct GlimmerEngine::Impl {
                     const int64_t min_target_pages =
                         std::min<int64_t>(max_needed_pages,
                             std::max<int64_t>(max_pages_per_slot, static_cast<int64_t>(parallel_slots) * 64));
-                    std::vector<int> global_owner(static_cast<size_t>(n_global_layers), -1);
-                    std::array<int, 4> local_global_count{};
-                    int max_local_global_count = 0;
-                    for (int l = 0; l < cfg.n_layers; ++l) {
-                        const int g = global_layer_idx[static_cast<size_t>(l)];
-                        if (g < 0) continue;
-                        const int owner = model.layers[static_cast<size_t>(l)].device;
-                        global_owner[static_cast<size_t>(g)] = owner;
-                        ++local_global_count[static_cast<size_t>(owner)];
-                    }
-                    for (int dev = 0; dev < model.num_gpus; ++dev) {
-                        max_local_global_count = std::max(max_local_global_count,
-                            local_global_count[static_cast<size_t>(dev)]);
-                    }
-                    for (int g = 0; g < n_global_layers; ++g) {
-                        if (global_owner[static_cast<size_t>(g)] < 0) {
-                            throw std::runtime_error("Paged KV global layer has no owning GPU");
-                        }
-                    }
+                    // Ownership/counts were validated once before workspace allocation.
 
                     std::array<uint64_t, 4> avail_for_pages{};
                     std::array<int, 4> can_map_host{};
@@ -7962,8 +7957,9 @@ struct GlimmerEngine::Impl {
             const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                // The paged forward traverses every owning GPU; retire pages only
+                // after every device stream has stopped referencing the old page IDs.
+                sync_all_gpu_streams();
                 kv_pool.complete_release(batch_fence);
                 st.all_tokens.clear();
                 st.pos = 0;
@@ -7976,8 +7972,9 @@ struct GlimmerEngine::Impl {
             const LogitMode lm = greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw;
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + (n_prompt - 1), 1, n_prompt - 1, lm, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                // The paged forward traverses every owning GPU; retire pages only
+                // after every device stream has stopped referencing the old page IDs.
+                sync_all_gpu_streams();
                 kv_pool.complete_release(batch_fence);
                 st.all_tokens.clear();
                 st.pos = 0;
