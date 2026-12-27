@@ -4422,13 +4422,17 @@ static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_kvq_tc_split_s1_parity (Q5_0/Q4_0 linear+pow2+compact SWA rings)\n");
 }
 
-__global__ void k_stage_pipeline_test_seed(uint32_t* value, uint32_t seed) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) *value = seed;
+namespace stage_pipeline_test_kernels {
+
+__global__ void seed(uint32_t* value, uint32_t seed_value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *value = seed_value;
 }
 
-__global__ void k_stage_pipeline_test_increment(uint32_t* value) {
+__global__ void increment(uint32_t* value) {
     if (blockIdx.x == 0 && threadIdx.x == 0) *value += 1u;
 }
+
+} // namespace stage_pipeline_test_kernels
 
 static void test_stage_pipeline_p2p_event_order() {
     int device_count = 0;
@@ -4520,9 +4524,9 @@ static void test_stage_pipeline_p2p_event_order() {
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         auto s0 = devices[0].stream;
-        k_stage_pipeline_test_seed<<<1, 1, 0, s0>>>(devices[0].payload.ptr,
+        stage_pipeline_test_kernels::seed<<<1, 1, 0, s0>>>(devices[0].payload.ptr,
                                                    static_cast<uint32_t>(mb + 1));
-        k_stage_pipeline_test_increment<<<1, 1, 0, s0>>>(devices[0].payload.ptr);
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s0>>>(devices[0].payload.ptr);
         GLIMMER_CUDA_CHECK(cudaGetLastError());
         GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[0], s0));
 
@@ -4533,7 +4537,7 @@ static void test_stage_pipeline_p2p_event_order() {
             devices[1].payload.ptr, 1, devices[0].payload.ptr, 0,
             sizeof(uint32_t), s1));
         GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[0], s1));
-        k_stage_pipeline_test_increment<<<1, 1, 0, s1>>>(devices[1].payload.ptr);
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s1>>>(devices[1].payload.ptr);
         GLIMMER_CUDA_CHECK(cudaGetLastError());
         GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[1], s1));
 
@@ -4544,7 +4548,7 @@ static void test_stage_pipeline_p2p_event_order() {
             devices[2].payload.ptr, 2, devices[1].payload.ptr, 1,
             sizeof(uint32_t), s2));
         GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[1], s2));
-        k_stage_pipeline_test_increment<<<1, 1, 0, s2>>>(devices[2].payload.ptr);
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s2>>>(devices[2].payload.ptr);
         GLIMMER_CUDA_CHECK(cudaGetLastError());
         GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[2], s2));
 
@@ -4555,7 +4559,7 @@ static void test_stage_pipeline_p2p_event_order() {
             devices[3].payload.ptr, 3, devices[2].payload.ptr, 2,
             sizeof(uint32_t), s3));
         GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[2], s3));
-        k_stage_pipeline_test_increment<<<1, 1, 0, s3>>>(devices[3].payload.ptr);
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s3>>>(devices[3].payload.ptr);
         GLIMMER_CUDA_CHECK(cudaGetLastError());
     }
 
