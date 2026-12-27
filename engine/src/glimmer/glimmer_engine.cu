@@ -2538,7 +2538,8 @@ struct GlimmerEngine::Impl {
             }
 
             // Split-KV + TC16 Split-K scratch
-            if (use_kv_split && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+            if ((use_kv_split || (paged_batch_active && model.num_gpus > 1 && w.sm_major == 7)) &&
+                cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                 const size_t n_ml = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(cfg.n_head) *
                                     static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
                 w.kv_part_o_floats = n_ml * static_cast<size_t>(cfg.head_dim);
@@ -7635,11 +7636,26 @@ struct GlimmerEngine::Impl {
                         w.sm_major, w.sm_count, w.stream);
             }
             if (!paged_tc_ok) {
-                kernels::launch_gqa_paged_batched_decode(
-                    lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
-                    d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
-                    B, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+                bool paged_v70_ok = false;
+                if (model.num_gpus > 1 && w.sm_major == 7 && w.kv_part_o != nullptr) {
+                    const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) *
+                                               static_cast<size_t>(cfg.n_head) *
+                                               static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
+                    paged_v70_ok = kernels::launch_gqa_paged_batched_decode_volta_splitk(
+                        lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                        w.kv_part_o_floats, part_ml_cap,
+                        d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, w.stream);
+                }
+                if (!paged_v70_ok) {
+                    kernels::launch_gqa_paged_batched_decode(
+                        lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                        d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+                }
             }
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
