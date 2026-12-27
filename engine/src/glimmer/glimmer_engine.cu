@@ -1616,6 +1616,9 @@ struct GlimmerEngine::Impl {
     uint8_t graph_batch_greedy_state[kBatchBucketCount] = {};
     cudaGraphExec_t graph_batch_raw[kBatchBucketCount] = {};
     uint8_t graph_batch_raw_state[kBatchBucketCount] = {};
+    // Per-stage graphs: mode 0 = greedy argmax, mode 1 = raw logits.
+    cudaGraphExec_t graph_stage_batch[4][2] = {};
+    uint8_t graph_stage_batch_state[4][2] = {};
     PinnedBuf<int32_t> h_df_anchor;
 
     struct RepackedEntry {
@@ -3157,6 +3160,17 @@ struct GlimmerEngine::Impl {
             if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
             if (graph_batch_raw[i])    { cudaGraphExecDestroy(graph_batch_raw[i]);    graph_batch_raw[i] = nullptr; }
         }
+        for (int stage = 0; stage < 4; ++stage) {
+            if (stage < model.num_gpus) cudaSetDevice(stage);
+            for (int mode = 0; mode < 2; ++mode) {
+                if (graph_stage_batch[stage][mode]) {
+                    cudaGraphExecDestroy(graph_stage_batch[stage][mode]);
+                    graph_stage_batch[stage][mode] = nullptr;
+                }
+                graph_stage_batch_state[stage][mode] = 0;
+            }
+        }
+        cudaSetDevice(0);
         if (graph_draft) {
             cudaSetDevice(model.draft_device);
             cudaGraphExecDestroy(graph_draft);
@@ -3452,6 +3466,17 @@ struct GlimmerEngine::Impl {
             graph_batch_greedy_state[i] = 0;
             graph_batch_raw_state[i] = 0;
         }
+        for (int stage = 0; stage < 4; ++stage) {
+            if (stage < model.num_gpus) cudaSetDevice(stage);
+            for (int mode = 0; mode < 2; ++mode) {
+                if (graph_stage_batch[stage][mode]) {
+                    cudaGraphExecDestroy(graph_stage_batch[stage][mode]);
+                    graph_stage_batch[stage][mode] = nullptr;
+                }
+                graph_stage_batch_state[stage][mode] = 0;
+            }
+        }
+        cudaSetDevice(0);
     }
 
     void evict_all_repacked() {
@@ -7374,8 +7399,20 @@ struct GlimmerEngine::Impl {
         }
         std::array<const int32_t*, 4> slot_ids_dev{};
         std::array<const int32_t*, 4> slot_pos_dev{};
-        slot_ids_dev[0] = d_sids;
-        slot_pos_dev[0] = d_spos;
+        if (use_stage_pipeline && flags.stage_graphs) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w0.d_prefill_slot_ids, d_sids, static_cast<size_t>(B) * sizeof(int32_t),
+                cudaMemcpyDeviceToDevice, w0.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w0.d_prefill_slot_pos, d_spos, static_cast<size_t>(B) * sizeof(int32_t),
+                cudaMemcpyDeviceToDevice, w0.stream));
+            slot_ids_dev[0] = w0.d_prefill_slot_ids;
+            slot_pos_dev[0] = w0.d_prefill_slot_pos;
+        } else {
+            slot_ids_dev[0] = d_sids;
+            slot_pos_dev[0] = d_spos;
+        }
         if (model.num_gpus > 1) {
             if (p2p_ok) {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -7385,10 +7422,10 @@ struct GlimmerEngine::Impl {
                     GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
                     GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(dw.stream, ev_tap[0].get(), 0));
                     GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
-                        dw.d_prefill_slot_ids, dev, d_sids, 0,
+                        dw.d_prefill_slot_ids, dev, slot_ids_dev[0], 0,
                         static_cast<size_t>(B) * sizeof(int32_t), dw.stream));
                     GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
-                        dw.d_prefill_slot_pos, dev, d_spos, 0,
+                        dw.d_prefill_slot_pos, dev, slot_pos_dev[0], 0,
                         static_cast<size_t>(B) * sizeof(int32_t), dw.stream));
                     slot_ids_dev[static_cast<size_t>(dev)] = dw.d_prefill_slot_ids;
                     slot_pos_dev[static_cast<size_t>(dev)] = dw.d_prefill_slot_pos;
@@ -7437,7 +7474,7 @@ struct GlimmerEngine::Impl {
         }
 
         int tap_idx = 0;
-        for (int l = 0; l < cfg.n_layers; ++l) {
+        auto handoff_layer = [&](int l) {
             const auto& lw = model.layers[l];
             const int d = lw.device;
             auto& w = ws[d];
@@ -7488,6 +7525,12 @@ struct GlimmerEngine::Impl {
             } else {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }
+        };
+
+        auto process_layer = [&](int l) {
+            const auto& lw = model.layers[l];
+            const int d = lw.device;
+            auto& w = ws[d];
             const int32_t* d_sids_local = slot_ids_dev[static_cast<size_t>(d)];
             const int32_t* d_spos_local = slot_pos_dev[static_cast<size_t>(d)];
             const bool is_local = (cfg.sw_pattern[l] != 0);
@@ -7521,7 +7564,7 @@ struct GlimmerEngine::Impl {
                     ck, cv, d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
                     B, cfg.n_head, cfg.n_kv, cfg.head_dim,
                     cfg.rms_eps, cfg.rope_base, is_local, swa_cap, w.stream);
-                break;
+                return;
             }
 
             // Q, K+V, Gate projections.
@@ -7794,6 +7837,63 @@ struct GlimmerEngine::Impl {
                     stage_h2d_pending = true;
                 }
                 ++tap_idx;
+            }        };
+
+        bool stage_graph_layout = use_stage_pipeline && flags.stage_graphs &&
+                                  is_batched_decode && !capture_taps && B == 4 &&
+                                  model.num_gpus == 4 &&
+                                  (logit_mode == LogitMode::AllGreedyArgmax ||
+                                   logit_mode == LogitMode::AllRaw);
+        std::array<int, 4> stage_begin = {-1, -1, -1, -1};
+        std::array<int, 4> stage_end = {-1, -1, -1, -1};
+        if (stage_graph_layout) {
+            int previous = -1;
+            int transitions = 0;
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                const int dev = model.layers[static_cast<size_t>(l)].device;
+                if (dev < 0 || dev >= 4) { stage_graph_layout = false; break; }
+                if (previous < 0) {
+                    if (dev != 0) stage_graph_layout = false;
+                } else if (dev != previous) {
+                    if (dev != previous + 1) stage_graph_layout = false;
+                    ++transitions;
+                }
+                if (stage_begin[static_cast<size_t>(dev)] < 0) {
+                    stage_begin[static_cast<size_t>(dev)] = l;
+                }
+                stage_end[static_cast<size_t>(dev)] = l + 1;
+                previous = dev;
+            }
+            stage_graph_layout = stage_graph_layout && previous == 3 && transitions == 3;
+            for (int stage = 0; stage < 4; ++stage) {
+                stage_graph_layout = stage_graph_layout &&
+                    stage_begin[static_cast<size_t>(stage)] >= 0 &&
+                    stage_end[static_cast<size_t>(stage)] > stage_begin[static_cast<size_t>(stage)];
+            }
+        }
+
+        if (stage_graph_layout) {
+            const int graph_mode = (logit_mode == LogitMode::AllGreedyArgmax) ? 0 : 1;
+            for (int stage = 0; stage < 4; ++stage) {
+                const int begin = stage_begin[static_cast<size_t>(stage)];
+                const int end = stage_end[static_cast<size_t>(stage)];
+                // Inter-stage P2P/event handoff and RMSNorm remain outside the
+                // capture boundary; only stage-local layer compute is graph-captured.
+                handoff_layer(begin);
+                auto stage_body = [&]() {
+                    for (int l = begin; l < end; ++l) process_layer(l);
+                };
+                auto& exec = graph_stage_batch[stage][graph_mode];
+                auto& state = graph_stage_batch_state[stage][graph_mode];
+                if (!run_or_capture_graph(stage, ws[stage].stream, exec, state,
+                                          stage_body, nullptr, /*warmup_first=*/true)) {
+                    stage_body();
+                }
+            }
+        } else {
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                handoff_layer(l);
+                process_layer(l);
             }
         }
 
