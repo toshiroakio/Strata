@@ -207,6 +207,7 @@ inline bool build_glimmer_paged_kv_layout(
         const int dev = layer_devices[static_cast<size_t>(l)];
         if (dev < 0 || dev >= n_gpus || dev < previous_device) {
             err = "glimmer paged KV layout: layer owners must be valid and monotonically ordered";
+            out = GlimmerPagedKvLayout{};
             return false;
         }
         previous_device = dev;
