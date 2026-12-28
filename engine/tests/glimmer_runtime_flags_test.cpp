@@ -1,5 +1,6 @@
 #undef NDEBUG
 
+#include "glimmer_admission.hpp"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_stage_pipeline.hpp"
 
@@ -30,6 +31,7 @@ static int g_total_failures = 0; // failures across all tests
 
 namespace {
 
+using strata::glimmer::AdmissionPolicy;
 using strata::glimmer::DraftDevicePref;
 using strata::glimmer::GlimmerRuntimeFlags;
 using strata::glimmer::SpecMode;
@@ -526,6 +528,78 @@ void test_from_process_env_smoke() {
     CHECK(f.tiles70_warps == 4 || f.tiles70_warps == 8 || f.tiles70_warps == 16);
 }
 
+void test_admission_policy() {
+    // Defaults: unlimited length, no interleaving (the historical synchronous path).
+    AdmissionPolicy d;
+    CHECK(d.max_prompt_tokens == 0);
+    CHECK(d.interleave_chunks == 0);
+    CHECK(!d.length_cap_enabled());
+    CHECK(!d.interleaving_enabled());
+    CHECK(!d.rejects(0));
+    CHECK(!d.rejects(1));
+    CHECK(!d.rejects(1000000));
+    CHECK(!d.should_yield(0));
+    CHECK(!d.should_yield(1));
+    CHECK(!d.should_yield(8));
+
+    // Length cap: reject only strictly above the cap; exactly at the cap is accepted.
+    AdmissionPolicy capped;
+    capped.max_prompt_tokens = 262144;
+    CHECK(capped.length_cap_enabled());
+    CHECK(!capped.rejects(0));
+    CHECK(!capped.rejects(262144));
+    CHECK(capped.rejects(262145));
+    CHECK(capped.rejects(168854 * 2)); // the 27-28.12 worker prompts dwarf typical caps
+
+    // Interleave: yield exactly on multiples of interleave_chunks.
+    AdmissionPolicy il;
+    il.interleave_chunks = 8;
+    CHECK(il.interleaving_enabled());
+    CHECK(!il.should_yield(0));
+    CHECK(!il.should_yield(7));
+    CHECK(il.should_yield(8));
+    CHECK(!il.should_yield(9));
+    CHECK(il.should_yield(16));
+    CHECK(il.should_yield(648));
+
+    // Combined policy: both guards are independent.
+    AdmissionPolicy both;
+    both.max_prompt_tokens = 1000;
+    both.interleave_chunks = 4;
+    CHECK(both.length_cap_enabled());
+    CHECK(both.interleaving_enabled());
+    CHECK(both.rejects(1001));
+    CHECK(!both.rejects(1000));
+    CHECK(both.should_yield(4));
+    CHECK(both.should_yield(8));
+    CHECK(!both.should_yield(5));
+
+    // Scheduling simulation: the engine's prefill loop yields after every
+    // interleave_chunks-th chunk. A 168854-token prompt at chunk=256 runs 660
+    // chunks (prefix_end = n_prompt - 1; the last token goes through the T=1
+    // path) and yields 82 times (chunks 8, 16, ..., 656), bounding the decode
+    // latency imposed on the other active slots to ~2048 prefilled tokens.
+    {
+        const size_t n_prompt = 168854;
+        const size_t chunk = 256;
+        AdmissionPolicy pol;
+        pol.interleave_chunks = 8;
+        size_t off = 0;
+        size_t chunks_run = 0;
+        size_t yields = 0;
+        const size_t prefix_end = n_prompt - 1;
+        while (off < prefix_end) {
+            const size_t c = prefix_end - off < chunk ? prefix_end - off : chunk;
+            off += c;
+            ++chunks_run;
+            if (pol.should_yield(chunks_run)) ++yields;
+        }
+        CHECK(chunks_run == (prefix_end + chunk - 1) / chunk); // 660
+        CHECK(yields == chunks_run / pol.interleave_chunks);   // 82
+        CHECK(yields >= 80);                                   // a huge prompt yields many times
+    }
+}
+
 } // namespace
 
 int main() {
@@ -550,6 +624,7 @@ int main() {
     bad += run("legacy_presence_flags", test_legacy_presence_flags);
     bad += run("prefill_mxfp8_tristate", test_prefill_mxfp8_tristate);
     bad += run("sm86_tristate_and_int8_prefill", test_sm86_tristate_and_int8_prefill);
+    bad += run("admission_policy", test_admission_policy);
     bad += run("from_process_env_smoke", test_from_process_env_smoke);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,

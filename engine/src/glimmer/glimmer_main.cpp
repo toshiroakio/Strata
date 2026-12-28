@@ -375,6 +375,42 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         st = ServeBatchSlot{};
     };
 
+    // Emit decode-step results for the active slots. Shared by the main loop and
+    // the admission yield hook below so both print identical BT/BDONE lines.
+    auto process_steps = [&](std::vector<BatchSlotStep>& steps) {
+        for (const auto& step : steps) {
+            if (step.slot < 0 || step.slot >= n_slots) continue;
+            auto& st = slots[static_cast<size_t>(step.slot)];
+            std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
+            st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
+            const bool is_eos = !st.ignore_eos &&
+                                (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
+            if (step.finished || is_eos) {
+                const char* reason = is_eos ? "stop"
+                                           : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
+                if (!step.finished && is_eos) {
+                    engine.batch_cancel(step.slot);
+                }
+                const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
+                std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
+                st = ServeBatchSlot{};
+            }
+        }
+        if (!steps.empty()) std::fflush(stdout);
+    };
+
+    // Slot-fairness interleave (opt-in; the engine only invokes the hook while
+    // AdmissionPolicy::interleave_chunks > 0, see glimmer_admission.hpp): during a
+    // long batch admission the engine yields between prefill chunks; run decode
+    // steps for the other active slots so one huge prompt cannot starve them.
+    // The hook runs on this thread inside batch_admit; it never touches the slot
+    // being admitted (that slot is not active until admission completes).
+    engine.set_admit_yield_hook([&](int /*admitting_slot*/) {
+        std::vector<BatchSlotStep> steps;
+        engine.batch_step(steps);
+        process_steps(steps);
+    });
+
     while (true) {
         const bool batch_busy = (engine.batch_active_count() > 0);
         bool have_line = false;
@@ -383,25 +419,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             if (!have_line) {
                 std::vector<BatchSlotStep> steps;
                 const bool stepped = engine.batch_step(steps);
-                for (const auto& step : steps) {
-                    if (step.slot < 0 || step.slot >= n_slots) continue;
-                    auto& st = slots[static_cast<size_t>(step.slot)];
-                    std::printf("BT %d %d\n", step.slot, static_cast<int>(step.token_id));
-                    st.generated = (step.generated > 0) ? step.generated : (st.generated + 1);
-                    const bool is_eos = !st.ignore_eos &&
-                                        (step.token_id == cfg.eos_id || step.token_id == cfg.eot_id);
-                    if (step.finished || is_eos) {
-                        const char* reason = is_eos ? "stop"
-                                           : (!step.finish_reason.empty() ? step.finish_reason.c_str() : "length");
-                        if (!step.finished && is_eos) {
-                            engine.batch_cancel(step.slot);
-                        }
-                        const double dms = (step.decode_ms > 0.0) ? step.decode_ms : elapsed_ms_since(st.start_tp);
-                        std::printf("BDONE %d %d %s %.1f\n", step.slot, st.generated, reason, dms);
-                        st = ServeBatchSlot{};
-                    }
-                }
-                if (!steps.empty()) std::fflush(stdout);
+                process_steps(steps);
                 if (!stepped && engine.batch_active_count() == 0 && eof_seen) return 0;
                 if (!stepped) {
                     // Safety exit if engine cannot advance while EOF was already received.
@@ -1547,6 +1565,9 @@ int main(int argc, char** argv) {
     bool engine_startup_in_progress = false;
     try {
         bool serve_line_proto = false;
+        // Slot-fairness admission policy (opt-in; see glimmer_admission.hpp).
+        int admit_interleave_chunks = 0;
+        int max_admit_prompt_tokens = 0;
         bool serve_stdio = false;
         bool info_mode = false;
         bool info_kv = false;
@@ -1640,6 +1661,20 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--prefill-chunk" && i + 1 < argc) {
                 opts.prefill_chunk = std::max(0, std::stoi(argv[++i]));
+            } else if (a == "--admit-interleave-chunks" && i + 1 < argc) {
+                int n = 0;
+                if (!parse_strict_int(argv[++i], n) || n < 0) {
+                    std::cerr << "Invalid --admit-interleave-chunks value (expected an integer >= 0)\n";
+                    return 2;
+                }
+                admit_interleave_chunks = n;
+            } else if (a == "--max-admit-prompt-tokens" && i + 1 < argc) {
+                int n = 0;
+                if (!parse_strict_int(argv[++i], n) || n < 0) {
+                    std::cerr << "Invalid --max-admit-prompt-tokens value (expected an integer >= 0)\n";
+                    return 2;
+                }
+                max_admit_prompt_tokens = n;
             } else if (a == "--host-selector" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.host_selector)) {
@@ -1762,6 +1797,26 @@ int main(int argc, char** argv) {
         for (int d = 0; d < opts.gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
+        }
+
+        // Slot-fairness admission policy (opt-in; defaults keep the historical
+        // synchronous admission path). Env vars are the fallback when the CLI
+        // flags are absent. See glimmer_admission.hpp.
+        {
+            AdmissionPolicy policy;
+            policy.interleave_chunks = static_cast<size_t>(std::max(0, admit_interleave_chunks));
+            policy.max_prompt_tokens = static_cast<size_t>(std::max(0, max_admit_prompt_tokens));
+            if (policy.interleave_chunks == 0) {
+                if (const char* e = std::getenv("GLIMMER_ADMIT_INTERLEAVE_CHUNKS")) {
+                    policy.interleave_chunks = static_cast<size_t>(std::strtoull(e, nullptr, 10));
+                }
+            }
+            if (policy.max_prompt_tokens == 0) {
+                if (const char* e = std::getenv("GLIMMER_MAX_ADMIT_PROMPT_TOKENS")) {
+                    policy.max_prompt_tokens = static_cast<size_t>(std::strtoull(e, nullptr, 10));
+                }
+            }
+            engine.set_admit_policy(policy);
         }
 
         if (!jobs_path.empty()) {

@@ -1440,6 +1440,11 @@ struct GlimmerEngine::Impl {
     GlimmerModelData model;
     EngineRuntimeInfo rt_info;
 
+    // Slot-fairness admission policy + yield hook (opt-in; see glimmer_admission.hpp).
+    // Defaults: no length cap, no interleaving -> historical synchronous path.
+    AdmissionPolicy admit_policy_;
+    AdmitYieldHook admit_yield_hook_;
+
     int max_ctx = 4096;
     int parallel_slots = 1;
     KvMode global_kv_mode = KvMode::Fp16;
@@ -8208,6 +8213,15 @@ struct GlimmerEngine::Impl {
             out_err = "prompt exceeds max_context";
             return false;
         }
+        // Slot-fairness length cap (opt-in; glimmer_admission.hpp): reject a
+        // pathological prompt up front instead of letting it pressure the KV pool
+        // and host RAM for the whole synchronous prefill.
+        if (admit_policy_.rejects(static_cast<size_t>(n_prompt))) {
+            out_err = "prompt exceeds admission cap (" + std::to_string(n_prompt) + " > " +
+                      std::to_string(admit_policy_.max_prompt_tokens) +
+                      " tokens); raise --max-admit-prompt-tokens or split the prompt";
+            return false;
+        }
         for (int32_t id : prompt_ids) {
             if (id < 0 || id >= cfg.vocab_size) {
                 out_err = "prompt token id out of vocab range";
@@ -8327,6 +8341,7 @@ struct GlimmerEngine::Impl {
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
+        int prefill_chunks_run = 0;
         for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
             const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
@@ -8340,6 +8355,16 @@ struct GlimmerEngine::Impl {
                 st.swa_oldest = 0;
                 st.active = false;
                 return false;
+            }
+            // Slot fairness (opt-in, glimmer_admission.hpp): yield between prefill
+            // chunks so the serving thread can run decode steps for the OTHER active
+            // slots; one huge prompt then cannot starve them (0.0 tok/s). The slot
+            // being admitted is not active until prefill completes, so the hook's
+            // batch_step never touches it. Empty hook or interleave_chunks == 0
+            // keeps the historical synchronous path.
+            ++prefill_chunks_run;
+            if (admit_yield_hook_ && admit_policy_.should_yield(static_cast<size_t>(prefill_chunks_run))) {
+                admit_yield_hook_(slot);
             }
         }
         {
@@ -10010,6 +10035,14 @@ void GlimmerEngine::batch_cancel(int slot) {
 
 int GlimmerEngine::batch_active_count() const {
     return impl_->batch_active_count_impl();
+}
+
+void GlimmerEngine::set_admit_policy(const AdmissionPolicy& policy) {
+    impl_->admit_policy_ = policy;
+}
+
+void GlimmerEngine::set_admit_yield_hook(AdmitYieldHook hook) {
+    impl_->admit_yield_hook_ = std::move(hook);
 }
 
 bool GlimmerEngine::run_batch_benchmark(const std::vector<std::vector<int32_t>>& prompts, int max_tokens,
