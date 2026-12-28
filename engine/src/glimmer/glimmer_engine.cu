@@ -2345,7 +2345,8 @@ struct GlimmerEngine::Impl {
         int cpu_ffn_layers_split = 0;
         int total_cpu_ffn_groups = 0;
         size_t host_ffn_bytes = 0;
-        int max_cpu_ff_dev[2] = {0, 0};
+        // One slot per GPU id (1..4 topology, matches ws[4]/ev_tap[4]/ev_stage_h2d[4]).
+        int max_cpu_ff_dev[4] = {0, 0, 0, 0};
         for (int l = 0; l < cfg.n_layers; ++l) {
             const auto& hf = model.layers[l].host_ffn;
             if (hf.active()) {
@@ -2353,7 +2354,24 @@ struct GlimmerEngine::Impl {
                 total_cpu_ffn_groups += hf.n_cpu_groups;
                 host_ffn_bytes += hf.gate.size() + hf.up.size() + hf.down.size();
                 const int d = model.layers[l].device;
+                if (d < 0 || d >= 4) {
+                    throw std::runtime_error("strata-glimmer internal error: layer " +
+                                             std::to_string(l) + " assigned to device " +
+                                             std::to_string(d) + " outside max_cpu_ff_dev[4]");
+                }
                 max_cpu_ff_dev[d] = std::max(max_cpu_ff_dev[d], hf.cpu_ff);
+            }
+        }
+        // A legitimate cpu_ff is a positive multiple of kGroupSize and <= n_ff
+        // (glimmer_model.hpp enforces cpu_groups <= n_ff/kGroupSize at slice time).
+        // Anything else is stack garbage: refuse to size a workspace from it.
+        for (int d = 0; d < 4; ++d) {
+            const int cff = max_cpu_ff_dev[d];
+            if (cff > 0 && (cff % HostFfnLayer::kGroupSize != 0 || cff > cfg.n_ff)) {
+                throw std::runtime_error(
+                    "strata-glimmer: invalid hybrid FFN width for device d=" + std::to_string(d) +
+                    ", got " + std::to_string(cff) + ", expected multiple of " +
+                    std::to_string(HostFfnLayer::kGroupSize) + " <= n_ff=" + std::to_string(cfg.n_ff));
             }
         }
         has_cpu_ffn = (total_cpu_ffn_groups > 0);
@@ -2681,6 +2699,10 @@ struct GlimmerEngine::Impl {
             w.ffn_q8_1 = w.alloc<uint8_t>(ffn_q8_rows * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
 
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
+            if (d < 0 || d >= 4) {
+                throw std::runtime_error("strata-glimmer internal error: device " +
+                                         std::to_string(d) + " outside max_cpu_ff_dev[4]");
+            }
             if (max_cpu_ff_dev[d] > 0) {
                 w.has_hybrid_ffn = true;
                 GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.copy_out_stream, cudaStreamNonBlocking));
@@ -3785,7 +3807,8 @@ struct GlimmerEngine::Impl {
             return a.role_order < b.role_order;
         });
 
-        size_t budget[2] = {0, 0};
+        // Indexed by device id (0..num_gpus-1, num_gpus <= 4) below — keep in step with max_cpu_ff_dev[4].
+        size_t budget[4] = {0, 0, 0, 0};
         for (int d = 0; d < model.num_gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             size_t free_b = 0, total_b = 0;
@@ -3807,8 +3830,9 @@ struct GlimmerEngine::Impl {
         }
 
         const bool want_r4_tiled = !flags.disable_sm86_tiled;
-        void* d_r4_tmp[2] = {nullptr, nullptr};
-        size_t tmp_cap[2] = {0, 0};
+        // Indexed by device id / c.dev (0..num_gpus-1, num_gpus <= 4) below.
+        void* d_r4_tmp[4] = {nullptr, nullptr, nullptr, nullptr};
+        size_t tmp_cap[4] = {0, 0, 0, 0};
         if (want_r4_tiled) {
             for (const auto& c : cands) {
                 if (ws[c.dev].sm_major == 8 && ws[c.dev].sm_minor == 6 && (c.mat->n_out & 15) == 0) {
