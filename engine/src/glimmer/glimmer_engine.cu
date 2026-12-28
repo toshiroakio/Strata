@@ -79,6 +79,9 @@ thread_local const char* g_glimmer_startup_phase = "Impl initializer";
 
 inline void set_glimmer_startup_phase(const char* phase) noexcept {
     g_glimmer_startup_phase = phase;
+    // Diagnostic (log-only): record every startup phase transition, so a crash
+    // or a bad_alloc identifies the failing phase even without a stack trace.
+    std::fprintf(stderr, "[glimmer] startup phase: %s\n", phase ? phase : "unknown");
 }
 
 inline double now_sec() {
@@ -306,6 +309,12 @@ struct HostMappedBuf {
         reset();
         if (nbytes == 0) return true;
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        // Diagnostic (log-only): record every host KV backing attempt with its
+        // inputs before either allocation path, so a future failure shows the
+        // exact requested size and the remaining pin budget.
+        std::fprintf(stderr,
+                     "[glimmer] HostMappedBuf alloc attempt: device=%d request_bytes=%zu pin_remaining=%zu\n",
+                     dev, nbytes, pin_remaining);
         if (pin_remaining >= nbytes) {
             void* hp = nullptr;
             if (cudaHostAlloc(&hp, nbytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && hp) {
@@ -1431,6 +1440,34 @@ struct GlimmerEngine::Impl {
     GlimmerModelData model;
     EngineRuntimeInfo rt_info;
 
+    // Slot-fairness admission policy + yield hook (opt-in; see glimmer_admission.hpp).
+    // Defaults: no length cap, no interleaving -> historical synchronous path.
+    AdmissionPolicy admit_policy_;
+    AdmitYieldHook admit_yield_hook_;
+    // Slot currently mid-admission (-1 = none, the file-wide sentinel). The
+    // slot-fairness yield hook re-enters the engine between prefill chunks, so
+    // another slot's prepare can fail while this slot's pages are mid-write;
+    // solo_slot0_reclaim_allowed() consults this to protect slot 0 then.
+    int admit_in_progress_slot_ = -1;
+
+    // RAII marker for the slot batch_admit_impl is admitting: the constructor
+    // saves the previous value and sets `slot`; the destructor restores the
+    // saved value (not a plain reset to -1), so nested admissions and early
+    // returns / GLIMMER_CUDA_CHECK exceptions all unwind correctly.
+    struct AdmitInProgressGuard {
+        Impl* impl = nullptr;
+        int saved_slot = -1;
+        explicit AdmitInProgressGuard(Impl* p, int slot)
+            : impl(p), saved_slot(p != nullptr ? p->admit_in_progress_slot_ : -1) {
+            if (impl != nullptr) impl->admit_in_progress_slot_ = slot;
+        }
+        ~AdmitInProgressGuard() {
+            if (impl != nullptr) impl->admit_in_progress_slot_ = saved_slot;
+        }
+        AdmitInProgressGuard(const AdmitInProgressGuard&) = delete;
+        AdmitInProgressGuard& operator=(const AdmitInProgressGuard&) = delete;
+    };
+
     int max_ctx = 4096;
     int parallel_slots = 1;
     KvMode global_kv_mode = KvMode::Fp16;
@@ -2308,7 +2345,8 @@ struct GlimmerEngine::Impl {
         int cpu_ffn_layers_split = 0;
         int total_cpu_ffn_groups = 0;
         size_t host_ffn_bytes = 0;
-        int max_cpu_ff_dev[2] = {0, 0};
+        // One slot per GPU id (1..4 topology, matches ws[4]/ev_tap[4]/ev_stage_h2d[4]).
+        int max_cpu_ff_dev[4] = {0, 0, 0, 0};
         for (int l = 0; l < cfg.n_layers; ++l) {
             const auto& hf = model.layers[l].host_ffn;
             if (hf.active()) {
@@ -2316,7 +2354,24 @@ struct GlimmerEngine::Impl {
                 total_cpu_ffn_groups += hf.n_cpu_groups;
                 host_ffn_bytes += hf.gate.size() + hf.up.size() + hf.down.size();
                 const int d = model.layers[l].device;
+                if (d < 0 || d >= 4) {
+                    throw std::runtime_error("strata-glimmer internal error: layer " +
+                                             std::to_string(l) + " assigned to device " +
+                                             std::to_string(d) + " outside max_cpu_ff_dev[4]");
+                }
                 max_cpu_ff_dev[d] = std::max(max_cpu_ff_dev[d], hf.cpu_ff);
+            }
+        }
+        // A legitimate cpu_ff is a positive multiple of kGroupSize and <= n_ff
+        // (glimmer_model.hpp enforces cpu_groups <= n_ff/kGroupSize at slice time).
+        // Anything else is stack garbage: refuse to size a workspace from it.
+        for (int d = 0; d < 4; ++d) {
+            const int cff = max_cpu_ff_dev[d];
+            if (cff > 0 && (cff % HostFfnLayer::kGroupSize != 0 || cff > cfg.n_ff)) {
+                throw std::runtime_error(
+                    "strata-glimmer: invalid hybrid FFN width for device d=" + std::to_string(d) +
+                    ", got " + std::to_string(cff) + ", expected multiple of " +
+                    std::to_string(HostFfnLayer::kGroupSize) + " <= n_ff=" + std::to_string(cfg.n_ff));
             }
         }
         has_cpu_ffn = (total_cpu_ffn_groups > 0);
@@ -2644,6 +2699,10 @@ struct GlimmerEngine::Impl {
             w.ffn_q8_1 = w.alloc<uint8_t>(ffn_q8_rows * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
 
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
+            if (d < 0 || d >= 4) {
+                throw std::runtime_error("strata-glimmer internal error: device " +
+                                         std::to_string(d) + " outside max_cpu_ff_dev[4]");
+            }
             if (max_cpu_ff_dev[d] > 0) {
                 w.has_hybrid_ffn = true;
                 GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.copy_out_stream, cudaStreamNonBlocking));
@@ -2839,6 +2898,49 @@ struct GlimmerEngine::Impl {
                     if (total_phys_pages < parallel_slots) {
                         throw std::runtime_error("Distributed paged KV pool cannot hold one page per slot");
                     }
+                    // Diagnostic (log-only): dump the complete KV sizing plan — every input and
+                    // every derived size — before any allocation happens. The 27–28.12 bad_alloc
+                    // failures (refused sizes 492 GiB..1.24 TiB, all ≡ 4096 mod 8192) exceeded
+                    // every formula bound below by 25..1000x, so the size values reached the
+                    // allocator corrupted; this dump makes the next occurrence self-identifying.
+                    const size_t pool_layer_bytes =
+                        static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
+                    const size_t swa_layer_bytes = static_cast<size_t>(parallel_slots) *
+                                                   static_cast<size_t>(batch_swa_cap) * swa_row_bytes;
+                    std::fprintf(stderr,
+                        "[glimmer] paged KV plan: ctx=%d parallel_slots=%d max_pages_per_slot=%d "
+                        "max_needed_pages=%lld total_phys_pages=%lld res_global=%d n_global_layers=%d "
+                        "kv_mode=%s n_layers=%d n_kv=%d head_dim=%d row_bytes=%zu "
+                        "bytes_per_page_1layer=%llu pool_layer_bytes=%zu swa_layer_bytes=%zu "
+                        "host_cap=%llu host_ram_usable=%llu pinned_budget=%llu "
+                        "avail_for_pages=[%llu,%llu,%llu,%llu]\n",
+                        max_ctx, parallel_slots, max_pages_per_slot,
+                        static_cast<long long>(max_needed_pages),
+                        static_cast<long long>(total_phys_pages),
+                        res_global, n_global_layers, kv_mode_name(global_kv_mode),
+                        cfg.n_layers, cfg.n_kv, cfg.head_dim, global_row_bytes,
+                        static_cast<unsigned long long>(bytes_per_page_1layer),
+                        pool_layer_bytes, swa_layer_bytes,
+                        static_cast<unsigned long long>(host_cap),
+                        static_cast<unsigned long long>(host_ram.usable_budget_bytes),
+                        static_cast<unsigned long long>(plan.pinned_kv_budget_bytes),
+                        static_cast<unsigned long long>(avail_for_pages[0]),
+                        static_cast<unsigned long long>(avail_for_pages[1]),
+                        static_cast<unsigned long long>(avail_for_pages[2]),
+                        static_cast<unsigned long long>(avail_for_pages[3]));
+                    // Guard (fires only on an already-impossible size): no valid plan produces a
+                    // layer pool larger than the entire host budget (pinned + usable). Refuse with
+                    // a descriptive error instead of a kernel-refused bad_alloc; the plan dump
+                    // above already printed the corrupted inputs. Never fires on the healthy path.
+                    const uint64_t host_budget_upper =
+                        static_cast<uint64_t>(plan.pinned_kv_budget_bytes) +
+                        host_ram.usable_budget_bytes;
+                    if (static_cast<uint64_t>(pool_layer_bytes) > host_budget_upper) {
+                        throw std::runtime_error(
+                            "glimmer: implausible paged KV pool layer size " +
+                            std::to_string(pool_layer_bytes) +
+                            " bytes (corrupted sizing input); see the [glimmer] paged KV plan dump above");
+                    }
                     kv_pool.init(total_phys_pages, parallel_slots, max_pages_per_slot, 64);
                     tiered_kv.configure(
                         static_cast<uint64_t>(total_phys_pages) *
@@ -2847,11 +2949,6 @@ struct GlimmerEngine::Impl {
                             static_cast<uint64_t>(n_global_layers - res_global) * bytes_per_page_1layer,
                         plan.global_kv_ssd_tier2_bytes,
                         opts.kv_spill_dir.empty() ? std::string() : (opts.kv_spill_dir + "/glimmer_kv_manifest.bin"));
-
-                    const size_t pool_layer_bytes =
-                        static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
-                    const size_t swa_layer_bytes = static_cast<size_t>(parallel_slots) *
-                                                   static_cast<size_t>(batch_swa_cap) * swa_row_bytes;
                     for (int dev = 0; dev < model.num_gpus; ++dev) {
                         auto& dw = ws[dev];
                         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
@@ -2882,6 +2979,9 @@ struct GlimmerEngine::Impl {
                                 dw.paged_global_k[static_cast<size_t>(g)] = dw.alloc<uint8_t>(pool_layer_bytes);
                                 dw.paged_global_v[static_cast<size_t>(g)] = dw.alloc<uint8_t>(pool_layer_bytes);
                             } else {
+                                std::fprintf(stderr,
+                                    "[glimmer] host KV layer alloc: dev=%d global_layer=%d pool_layer_bytes=%zu\n",
+                                    dev, g, pool_layer_bytes);
                                 uint8_t* hk = dw.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
                                 uint8_t* hv = dw.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
                                 if (!hk || !hv) {
@@ -2912,6 +3012,20 @@ struct GlimmerEngine::Impl {
                     const int cap = is_full ? max_ctx : target_swa_alloc_cap;
                     const size_t total_bytes = static_cast<size_t>(cap) * rb;
                     if (spill_to_host) {
+                        std::fprintf(stderr,
+                            "[glimmer] host KV layer alloc: dev=%d layer=%d solo_total_bytes=%zu\n",
+                            d, l, total_bytes);
+                        // Guard (fires only on an already-impossible size): see the paged-path
+                        // guard above. Never fires on the healthy path.
+                        const uint64_t solo_budget_upper =
+                            static_cast<uint64_t>(plan.pinned_kv_budget_bytes) +
+                            host_ram.usable_budget_bytes;
+                        if (static_cast<uint64_t>(total_bytes) > solo_budget_upper) {
+                            throw std::runtime_error(
+                                "glimmer: implausible solo host KV size " +
+                                std::to_string(total_bytes) +
+                                " bytes (corrupted sizing input); see the [glimmer] startup phase dumps above");
+                        }
                         void* pk = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
                         void* pv = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
                         if (!pk || !pv) {
@@ -3693,7 +3807,8 @@ struct GlimmerEngine::Impl {
             return a.role_order < b.role_order;
         });
 
-        size_t budget[2] = {0, 0};
+        // Indexed by device id (0..num_gpus-1, num_gpus <= 4) below — keep in step with max_cpu_ff_dev[4].
+        size_t budget[4] = {0, 0, 0, 0};
         for (int d = 0; d < model.num_gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             size_t free_b = 0, total_b = 0;
@@ -3715,8 +3830,9 @@ struct GlimmerEngine::Impl {
         }
 
         const bool want_r4_tiled = !flags.disable_sm86_tiled;
-        void* d_r4_tmp[2] = {nullptr, nullptr};
-        size_t tmp_cap[2] = {0, 0};
+        // Indexed by device id / c.dev (0..num_gpus-1, num_gpus <= 4) below.
+        void* d_r4_tmp[4] = {nullptr, nullptr, nullptr, nullptr};
+        size_t tmp_cap[4] = {0, 0, 0, 0};
         if (want_r4_tiled) {
             for (const auto& c : cands) {
                 if (ws[c.dev].sm_major == 8 && ws[c.dev].sm_minor == 6 && (c.mat->n_out & 15) == 0) {
@@ -7430,8 +7546,9 @@ struct GlimmerEngine::Impl {
             const int64_t need = kv_pool.estimate_write_pages(slot, pos0, n_tokens);
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
             prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
-            if (!prep.ok && slot != 0 && !batch_slots_state.empty() &&
-                !batch_slots_state[0].active && kv_pool.active_pages[0] > 0) {
+            if (!prep.ok && !batch_slots_state.empty() &&
+                solo_slot0_reclaim_allowed(slot, batch_slots_state[0].active,
+                                           kv_pool.active_pages[0], admit_in_progress_slot_)) {
                 // Reclaim idle cached solo slot-0 pages so batch admission never OOMs (#11186).
                 release_solo_paged_slot0();
                 invalidate_cache();
@@ -8144,6 +8261,15 @@ struct GlimmerEngine::Impl {
             out_err = "prompt exceeds max_context";
             return false;
         }
+        // Slot-fairness length cap (opt-in; glimmer_admission.hpp): reject a
+        // pathological prompt up front instead of letting it pressure the KV pool
+        // and host RAM for the whole synchronous prefill.
+        if (admit_policy_.rejects(static_cast<size_t>(n_prompt))) {
+            out_err = "prompt exceeds admission cap (" + std::to_string(n_prompt) + " > " +
+                      std::to_string(admit_policy_.max_prompt_tokens) +
+                      " tokens); raise --max-admit-prompt-tokens or split the prompt";
+            return false;
+        }
         for (int32_t id : prompt_ids) {
             if (id < 0 || id >= cfg.vocab_size) {
                 out_err = "prompt token id out of vocab range";
@@ -8211,6 +8337,11 @@ struct GlimmerEngine::Impl {
         }
 
         // Paged multi-request C2..C64 admission with CoW prefix sharing + intact-SWA verification!
+        // Mark this slot mid-admission for the chunk loop, the T=1 forward and
+        // the st.active update below: the yield hook re-enters the engine, and a
+        // failed prepare for another slot must not reclaim pages already
+        // written for this slot (solo_slot0_reclaim_allowed / #11186).
+        const AdmitInProgressGuard admit_guard(this, slot);
         if (kv_pool.pending_release_pages > 0) {
             sync_all_gpu_streams();
             kv_pool.complete_release(batch_fence);
@@ -8263,6 +8394,7 @@ struct GlimmerEngine::Impl {
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
+        int prefill_chunks_run = 0;
         for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
             const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
@@ -8276,6 +8408,16 @@ struct GlimmerEngine::Impl {
                 st.swa_oldest = 0;
                 st.active = false;
                 return false;
+            }
+            // Slot fairness (opt-in, glimmer_admission.hpp): yield between prefill
+            // chunks so the serving thread can run decode steps for the OTHER active
+            // slots; one huge prompt then cannot starve them (0.0 tok/s). The slot
+            // being admitted is not active until prefill completes, so the hook's
+            // batch_step never touches it. Empty hook or interleave_chunks == 0
+            // keeps the historical synchronous path.
+            ++prefill_chunks_run;
+            if (admit_yield_hook_ && admit_policy_.should_yield(static_cast<size_t>(prefill_chunks_run))) {
+                admit_yield_hook_(slot);
             }
         }
         {
@@ -9946,6 +10088,14 @@ void GlimmerEngine::batch_cancel(int slot) {
 
 int GlimmerEngine::batch_active_count() const {
     return impl_->batch_active_count_impl();
+}
+
+void GlimmerEngine::set_admit_policy(const AdmissionPolicy& policy) {
+    impl_->admit_policy_ = policy;
+}
+
+void GlimmerEngine::set_admit_yield_hook(AdmitYieldHook hook) {
+    impl_->admit_yield_hook_ = std::move(hook);
 }
 
 bool GlimmerEngine::run_batch_benchmark(const std::vector<std::vector<int32_t>>& prompts, int max_tokens,
