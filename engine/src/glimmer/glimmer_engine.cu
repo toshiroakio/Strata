@@ -84,6 +84,28 @@ inline void set_glimmer_startup_phase(const char* phase) noexcept {
     std::fprintf(stderr, "[glimmer] startup phase: %s\n", phase ? phase : "unknown");
 }
 
+// Diagnostic (log-only, bad_alloc hunt): trace every host allocation attempt in
+// the early startup phase ("GPU workspaces and distributed KV allocation"). The
+// ATTEMPT line is printed and flushed BEFORE the allocation, so a bad_alloc or
+// abort leaves the last line naming the failing site and its requested size;
+// the OK line confirms a site completed. Single greppable marker:
+// GLIMMER_DIAG_ALLOC. Log-only: never changes behaviour, never catches or
+// swallows exceptions, adds no total catch blocks.
+inline void glimmer_diag_alloc(const char* site, unsigned long long request_bytes) noexcept {
+    std::fprintf(stderr, "GLIMMER_DIAG_ALLOC phase=early-alloc site=%s request_bytes=%llu\n",
+                 site, request_bytes);
+    std::fflush(stderr);
+}
+
+inline void glimmer_diag_alloc_ok(const char* site) noexcept {
+    std::fprintf(stderr, "GLIMMER_DIAG_ALLOC_OK phase=early-alloc site=%s\n", site);
+    std::fflush(stderr);
+}
+
+#define GLIMMER_DIAG_ALLOC(site, bytes_expr) \
+    glimmer_diag_alloc((site), static_cast<unsigned long long>(bytes_expr))
+#define GLIMMER_DIAG_ALLOC_OK(site) glimmer_diag_alloc_ok((site))
+
 inline double now_sec() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
@@ -2692,10 +2714,19 @@ struct GlimmerEngine::Impl {
                     w.ev_h2d_slot_done[s].create(d, cudaEventDisableTiming);
                     w.ev_cpu_y_consumed[s].create(d, cudaEventDisableTiming);
                     w.d_y_cpu[s] = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+                    GLIMMER_DIAG_ALLOC("hybrid_ffn.h_ffn_x",
+                        static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H) * sizeof(float));
                     w.h_ffn_x[s].alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+                    GLIMMER_DIAG_ALLOC_OK("hybrid_ffn.h_ffn_x");
+                    GLIMMER_DIAG_ALLOC("hybrid_ffn.h_ffn_y",
+                        static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H) * sizeof(float));
                     w.h_ffn_y[s].alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+                    GLIMMER_DIAG_ALLOC_OK("hybrid_ffn.h_ffn_y");
                 }
+                GLIMMER_DIAG_ALLOC("hybrid_ffn.cpu_ffn_act_mid",
+                    static_cast<size_t>(kMaxChunk) * static_cast<size_t>(max_cpu_ff_dev[d]) * sizeof(float));
                 w.cpu_ffn_act_mid.resize(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(max_cpu_ff_dev[d]));
+                GLIMMER_DIAG_ALLOC_OK("hybrid_ffn.cpu_ffn_act_mid");
             }
 
             // Split-KV + TC16 Split-K scratch
@@ -2750,8 +2781,12 @@ struct GlimmerEngine::Impl {
                 w.df_d_kv_len = w.alloc<int>(1);
                 w.df_d_min_pos = w.alloc<int>(1);
                 kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_min_pos, 0);
+                GLIMMER_DIAG_ALLOC("dflash.df_cache_k", static_cast<size_t>(dc.n_layers) * sizeof(__half*));
                 w.df_cache_k.resize(static_cast<size_t>(dc.n_layers), nullptr);
+                GLIMMER_DIAG_ALLOC_OK("dflash.df_cache_k");
+                GLIMMER_DIAG_ALLOC("dflash.df_cache_v", static_cast<size_t>(dc.n_layers) * sizeof(__half*));
                 w.df_cache_v.resize(static_cast<size_t>(dc.n_layers), nullptr);
+                GLIMMER_DIAG_ALLOC_OK("dflash.df_cache_v");
                 for (int l = 0; l < dc.n_layers; ++l) {
                     const size_t elems = static_cast<size_t>(draft_kv_alloc_cap) *
                                          static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim);
