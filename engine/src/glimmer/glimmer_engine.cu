@@ -1444,6 +1444,29 @@ struct GlimmerEngine::Impl {
     // Defaults: no length cap, no interleaving -> historical synchronous path.
     AdmissionPolicy admit_policy_;
     AdmitYieldHook admit_yield_hook_;
+    // Slot currently mid-admission (-1 = none, the file-wide sentinel). The
+    // slot-fairness yield hook re-enters the engine between prefill chunks, so
+    // another slot's prepare can fail while this slot's pages are mid-write;
+    // solo_slot0_reclaim_allowed() consults this to protect slot 0 then.
+    int admit_in_progress_slot_ = -1;
+
+    // RAII marker for the slot batch_admit_impl is admitting: the constructor
+    // saves the previous value and sets `slot`; the destructor restores the
+    // saved value (not a plain reset to -1), so nested admissions and early
+    // returns / GLIMMER_CUDA_CHECK exceptions all unwind correctly.
+    struct AdmitInProgressGuard {
+        Impl* impl = nullptr;
+        int saved_slot = -1;
+        explicit AdmitInProgressGuard(Impl* p, int slot)
+            : impl(p), saved_slot(p != nullptr ? p->admit_in_progress_slot_ : -1) {
+            if (impl != nullptr) impl->admit_in_progress_slot_ = slot;
+        }
+        ~AdmitInProgressGuard() {
+            if (impl != nullptr) impl->admit_in_progress_slot_ = saved_slot;
+        }
+        AdmitInProgressGuard(const AdmitInProgressGuard&) = delete;
+        AdmitInProgressGuard& operator=(const AdmitInProgressGuard&) = delete;
+    };
 
     int max_ctx = 4096;
     int parallel_slots = 1;
@@ -7499,8 +7522,9 @@ struct GlimmerEngine::Impl {
             const int64_t need = kv_pool.estimate_write_pages(slot, pos0, n_tokens);
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
             prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
-            if (!prep.ok && slot != 0 && !batch_slots_state.empty() &&
-                !batch_slots_state[0].active && kv_pool.active_pages[0] > 0) {
+            if (!prep.ok && !batch_slots_state.empty() &&
+                solo_slot0_reclaim_allowed(slot, batch_slots_state[0].active,
+                                           kv_pool.active_pages[0], admit_in_progress_slot_)) {
                 // Reclaim idle cached solo slot-0 pages so batch admission never OOMs (#11186).
                 release_solo_paged_slot0();
                 invalidate_cache();
@@ -8289,6 +8313,11 @@ struct GlimmerEngine::Impl {
         }
 
         // Paged multi-request C2..C64 admission with CoW prefix sharing + intact-SWA verification!
+        // Mark this slot mid-admission for the chunk loop, the T=1 forward and
+        // the st.active update below: the yield hook re-enters the engine, and a
+        // failed prepare for another slot must not reclaim pages already
+        // written for this slot (solo_slot0_reclaim_allowed / #11186).
+        const AdmitInProgressGuard admit_guard(this, slot);
         if (kv_pool.pending_release_pages > 0) {
             sync_all_gpu_streams();
             kv_pool.complete_release(batch_fence);

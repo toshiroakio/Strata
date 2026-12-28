@@ -1,6 +1,7 @@
 #undef NDEBUG
 
 #include "glimmer_admission.hpp"
+#include "glimmer_kv_pool.hpp"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_stage_pipeline.hpp"
 
@@ -34,6 +35,8 @@ namespace {
 using strata::glimmer::AdmissionPolicy;
 using strata::glimmer::DraftDevicePref;
 using strata::glimmer::GlimmerRuntimeFlags;
+using strata::glimmer::KvPrepareResult;
+using strata::glimmer::SharedKvPageCore;
 using strata::glimmer::SpecMode;
 using strata::glimmer::VisionFastMode;
 using strata::glimmer::normalize_flags;
@@ -49,6 +52,7 @@ using strata::glimmer::parse_spec_mode;
 using strata::glimmer::parse_tc16_bm;
 using strata::glimmer::parse_tiles70_warps;
 using strata::glimmer::make_stage_pipeline_plan;
+using strata::glimmer::solo_slot0_reclaim_allowed;
 
 // Compile-time checks prove pure-host constexpr friendliness.
 static_assert(parse_env_bool("true", false));
@@ -600,6 +604,80 @@ void test_admission_policy() {
     }
 }
 
+void test_solo_slot0_reclaim_guard() {
+    // Part 1: the pure predicate behind the engine's slot-0 reclaim branch
+    // (glimmer_engine.cu prepare_slot_pages, #11186).
+    // Slot 0 is itself mid-admission (pages written by earlier chunks, st.active
+    // still false): reclaiming its pages would corrupt the in-flight KV.
+    CHECK(!solo_slot0_reclaim_allowed(2, false, 3, 0));
+    // No admission in progress (-1 sentinel): the historical #11186 reclaim stands.
+    CHECK(solo_slot0_reclaim_allowed(2, false, 3, -1));
+    // A different slot is being admitted: slot 0 is idle-cached, reclaim is fine.
+    CHECK(solo_slot0_reclaim_allowed(2, false, 3, 5));
+    // Slot 0 is a serving slot: live KV, never a reclaim target.
+    CHECK(!solo_slot0_reclaim_allowed(2, true, 3, -1));
+    // Slot 0 is the failing slot: the solo-reclaim branch does not apply.
+    CHECK(!solo_slot0_reclaim_allowed(0, false, 3, -1));
+    // Slot 0 holds no pages: nothing to reclaim.
+    CHECK(!solo_slot0_reclaim_allowed(2, false, 0, -1));
+
+    // Part 2: pool simulation with SharedKvPageCore (the engine's kv_pool core).
+    // Small pool: 2 physical pages, slots 0..2. Slot 0's admission prepares 128
+    // tokens (2 pages), exhausting the pool while batch_slots_state[0].active is
+    // still false; slot 2's prepare then fails -- exactly the state in which the
+    // engine used to reclaim slot 0's in-flight pages.
+    auto setup_exhausted = [](SharedKvPageCore& pool) {
+        const KvPrepareResult a = pool.prepare_write(0, 0, 128);
+        CHECK(a.ok);
+        CHECK(pool.active_pages[0] == 2); // slot 0's admission pages are mapped
+        CHECK(pool.free_pages() == 0);
+        const KvPrepareResult b = pool.prepare_write(2, 0, 64);
+        CHECK(!b.ok); // slot 2 admission fails: pool exhausted
+    };
+
+    // (a) Old path (admit_in_progress_slot != 0): the predicate allows the
+    //     reclaim and release_from sweeps slot 0's pages into the free list ...
+    {
+        SharedKvPageCore pool;
+        pool.init(2, 3, 4);
+        setup_exhausted(pool);
+        CHECK(solo_slot0_reclaim_allowed(2, false, pool.active_pages[0], -1));
+        const int32_t p0 = pool.slot_pt(0)[0];
+        const int32_t p1 = pool.slot_pt(0)[1];
+        CHECK(p0 >= 0 && p1 >= 0);
+        pool.release_from(0, 0); // what release_solo_paged_slot0() does to the pool
+        CHECK(pool.active_pages[0] == 0);
+        CHECK(pool.slot_pt(0)[0] == -1 && pool.slot_pt(0)[1] == -1);
+        CHECK(pool.free_pages() == 2); // slot 0's in-flight pages are gone ...
+        const KvPrepareResult c = pool.prepare_write(1, 0, 64);
+        CHECK(c.ok);
+        // ... and can be handed to another slot: silent KV corruption.
+        CHECK(pool.slot_pt(1)[0] == p0 || pool.slot_pt(1)[0] == p1);
+    }
+
+    // (b) Guarded path (admit_in_progress_slot == 0, slot 0 mid-admission): the
+    //     predicate vetoes the reclaim, so the engine fails the admission
+    //     instead and slot 0's page table and counters stay intact.
+    {
+        SharedKvPageCore pool;
+        pool.init(2, 3, 4);
+        setup_exhausted(pool);
+        CHECK(!solo_slot0_reclaim_allowed(2, false, pool.active_pages[0], 0));
+        const int64_t active0 = pool.active_pages[0];
+        const int64_t free0 = pool.free_pages();
+        const int32_t p0 = pool.slot_pt(0)[0];
+        const int32_t p1 = pool.slot_pt(0)[1];
+        // Slot 2's admission still fails cleanly (no reclaim was called) ...
+        const KvPrepareResult d = pool.prepare_write(2, 0, 64);
+        CHECK(!d.ok);
+        // ... and slot 0's pages survived: table intact, counters unchanged.
+        CHECK(pool.slot_pt(0)[0] == p0 && pool.slot_pt(0)[1] == p1);
+        CHECK(pool.slot_pt(0)[0] >= 0 && pool.slot_pt(0)[1] >= 0);
+        CHECK(pool.active_pages[0] == active0);
+        CHECK(pool.free_pages() == free0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -625,6 +703,7 @@ int main() {
     bad += run("prefill_mxfp8_tristate", test_prefill_mxfp8_tristate);
     bad += run("sm86_tristate_and_int8_prefill", test_sm86_tristate_and_int8_prefill);
     bad += run("admission_policy", test_admission_policy);
+    bad += run("solo_slot0_reclaim_guard", test_solo_slot0_reclaim_guard);
     bad += run("from_process_env_smoke", test_from_process_env_smoke);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,

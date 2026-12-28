@@ -32,6 +32,7 @@
 // engine/tests/glimmer_runtime_flags_test.cpp.
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 
 namespace strata {
@@ -64,6 +65,22 @@ struct AdmissionPolicy {
 // admitted; the hook typically runs decode steps for the other active slots.
 // Default (empty) means no yielding, matching the historical behavior.
 using AdmitYieldHook = std::function<void(int)>;
+
+// Slot-0 reclaim decision (#11186 vs. a slot 0 that is itself mid-admission).
+//
+// The engine reclaims idle cached solo slot-0 pages when another slot's batch
+// admission runs out of KV pages (glimmer_engine.cu, prepare_slot_pages). When
+// slot 0 is itself mid-admission, its pages are already being written by
+// earlier prefill chunks while its st.active flag is still false, so reclaiming
+// them would silently corrupt the in-flight KV. admit_in_progress_slot is the
+// slot batch_admit is currently admitting (-1 = none); the slot-0 reclaim must
+// not wipe slot 0 while that slot is the one being admitted.
+inline bool solo_slot0_reclaim_allowed(int failing_slot, bool slot0_active,
+                                       std::int64_t slot0_active_pages,
+                                       int admit_in_progress_slot) noexcept {
+    return failing_slot != 0 && !slot0_active && slot0_active_pages > 0 &&
+           admit_in_progress_slot != 0;
+}
 
 } // namespace glimmer
 } // namespace strata
