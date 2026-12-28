@@ -79,6 +79,9 @@ thread_local const char* g_glimmer_startup_phase = "Impl initializer";
 
 inline void set_glimmer_startup_phase(const char* phase) noexcept {
     g_glimmer_startup_phase = phase;
+    // Diagnostic (log-only): record every startup phase transition, so a crash
+    // or a bad_alloc identifies the failing phase even without a stack trace.
+    std::fprintf(stderr, "[glimmer] startup phase: %s\n", phase ? phase : "unknown");
 }
 
 inline double now_sec() {
@@ -306,6 +309,12 @@ struct HostMappedBuf {
         reset();
         if (nbytes == 0) return true;
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        // Diagnostic (log-only): record every host KV backing attempt with its
+        // inputs before either allocation path, so a future failure shows the
+        // exact requested size and the remaining pin budget.
+        std::fprintf(stderr,
+                     "[glimmer] HostMappedBuf alloc attempt: device=%d request_bytes=%zu pin_remaining=%zu\n",
+                     dev, nbytes, pin_remaining);
         if (pin_remaining >= nbytes) {
             void* hp = nullptr;
             if (cudaHostAlloc(&hp, nbytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && hp) {
@@ -2839,6 +2848,49 @@ struct GlimmerEngine::Impl {
                     if (total_phys_pages < parallel_slots) {
                         throw std::runtime_error("Distributed paged KV pool cannot hold one page per slot");
                     }
+                    // Diagnostic (log-only): dump the complete KV sizing plan — every input and
+                    // every derived size — before any allocation happens. The 27–28.12 bad_alloc
+                    // failures (refused sizes 492 GiB..1.24 TiB, all ≡ 4096 mod 8192) exceeded
+                    // every formula bound below by 25..1000x, so the size values reached the
+                    // allocator corrupted; this dump makes the next occurrence self-identifying.
+                    const size_t pool_layer_bytes =
+                        static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
+                    const size_t swa_layer_bytes = static_cast<size_t>(parallel_slots) *
+                                                   static_cast<size_t>(batch_swa_cap) * swa_row_bytes;
+                    std::fprintf(stderr,
+                        "[glimmer] paged KV plan: ctx=%d parallel_slots=%d max_pages_per_slot=%d "
+                        "max_needed_pages=%lld total_phys_pages=%lld res_global=%d n_global_layers=%d "
+                        "kv_mode=%s n_layers=%d n_kv=%d head_dim=%d row_bytes=%zu "
+                        "bytes_per_page_1layer=%llu pool_layer_bytes=%zu swa_layer_bytes=%zu "
+                        "host_cap=%llu host_ram_usable=%llu pinned_budget=%llu "
+                        "avail_for_pages=[%llu,%llu,%llu,%llu]\n",
+                        max_ctx, parallel_slots, max_pages_per_slot,
+                        static_cast<long long>(max_needed_pages),
+                        static_cast<long long>(total_phys_pages),
+                        res_global, n_global_layers, kv_mode_name(global_kv_mode),
+                        cfg.n_layers, cfg.n_kv, cfg.head_dim, global_row_bytes,
+                        static_cast<unsigned long long>(bytes_per_page_1layer),
+                        pool_layer_bytes, swa_layer_bytes,
+                        static_cast<unsigned long long>(host_cap),
+                        static_cast<unsigned long long>(host_ram.usable_budget_bytes),
+                        static_cast<unsigned long long>(plan.pinned_kv_budget_bytes),
+                        static_cast<unsigned long long>(avail_for_pages[0]),
+                        static_cast<unsigned long long>(avail_for_pages[1]),
+                        static_cast<unsigned long long>(avail_for_pages[2]),
+                        static_cast<unsigned long long>(avail_for_pages[3]));
+                    // Guard (fires only on an already-impossible size): no valid plan produces a
+                    // layer pool larger than the entire host budget (pinned + usable). Refuse with
+                    // a descriptive error instead of a kernel-refused bad_alloc; the plan dump
+                    // above already printed the corrupted inputs. Never fires on the healthy path.
+                    const uint64_t host_budget_upper =
+                        static_cast<uint64_t>(plan.pinned_kv_budget_bytes) +
+                        host_ram.usable_budget_bytes;
+                    if (static_cast<uint64_t>(pool_layer_bytes) > host_budget_upper) {
+                        throw std::runtime_error(
+                            "glimmer: implausible paged KV pool layer size " +
+                            std::to_string(pool_layer_bytes) +
+                            " bytes (corrupted sizing input); see the [glimmer] paged KV plan dump above");
+                    }
                     kv_pool.init(total_phys_pages, parallel_slots, max_pages_per_slot, 64);
                     tiered_kv.configure(
                         static_cast<uint64_t>(total_phys_pages) *
@@ -2847,11 +2899,6 @@ struct GlimmerEngine::Impl {
                             static_cast<uint64_t>(n_global_layers - res_global) * bytes_per_page_1layer,
                         plan.global_kv_ssd_tier2_bytes,
                         opts.kv_spill_dir.empty() ? std::string() : (opts.kv_spill_dir + "/glimmer_kv_manifest.bin"));
-
-                    const size_t pool_layer_bytes =
-                        static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
-                    const size_t swa_layer_bytes = static_cast<size_t>(parallel_slots) *
-                                                   static_cast<size_t>(batch_swa_cap) * swa_row_bytes;
                     for (int dev = 0; dev < model.num_gpus; ++dev) {
                         auto& dw = ws[dev];
                         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
@@ -2882,6 +2929,9 @@ struct GlimmerEngine::Impl {
                                 dw.paged_global_k[static_cast<size_t>(g)] = dw.alloc<uint8_t>(pool_layer_bytes);
                                 dw.paged_global_v[static_cast<size_t>(g)] = dw.alloc<uint8_t>(pool_layer_bytes);
                             } else {
+                                std::fprintf(stderr,
+                                    "[glimmer] host KV layer alloc: dev=%d global_layer=%d pool_layer_bytes=%zu\n",
+                                    dev, g, pool_layer_bytes);
                                 uint8_t* hk = dw.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
                                 uint8_t* hv = dw.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
                                 if (!hk || !hv) {
@@ -2912,6 +2962,20 @@ struct GlimmerEngine::Impl {
                     const int cap = is_full ? max_ctx : target_swa_alloc_cap;
                     const size_t total_bytes = static_cast<size_t>(cap) * rb;
                     if (spill_to_host) {
+                        std::fprintf(stderr,
+                            "[glimmer] host KV layer alloc: dev=%d layer=%d solo_total_bytes=%zu\n",
+                            d, l, total_bytes);
+                        // Guard (fires only on an already-impossible size): see the paged-path
+                        // guard above. Never fires on the healthy path.
+                        const uint64_t solo_budget_upper =
+                            static_cast<uint64_t>(plan.pinned_kv_budget_bytes) +
+                            host_ram.usable_budget_bytes;
+                        if (static_cast<uint64_t>(total_bytes) > solo_budget_upper) {
+                            throw std::runtime_error(
+                                "glimmer: implausible solo host KV size " +
+                                std::to_string(total_bytes) +
+                                " bytes (corrupted sizing input); see the [glimmer] startup phase dumps above");
+                        }
                         void* pk = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
                         void* pv = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
                         if (!pk || !pv) {
