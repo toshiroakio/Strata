@@ -1801,20 +1801,23 @@ int main(int argc, char** argv) {
 
         // Slot-fairness admission policy (opt-in; defaults keep the historical
         // synchronous admission path). Env vars are the fallback when the CLI
-        // flags are absent. See glimmer_admission.hpp.
+        // flags are absent; resolve_admit_policy_value (glimmer_admission.hpp)
+        // parses them strictly, so garbage fails loudly instead of wrapping.
         {
             AdmissionPolicy policy;
-            policy.interleave_chunks = static_cast<size_t>(std::max(0, admit_interleave_chunks));
-            policy.max_prompt_tokens = static_cast<size_t>(std::max(0, max_admit_prompt_tokens));
-            if (policy.interleave_chunks == 0) {
-                if (const char* e = std::getenv("GLIMMER_ADMIT_INTERLEAVE_CHUNKS")) {
-                    policy.interleave_chunks = static_cast<size_t>(std::strtoull(e, nullptr, 10));
-                }
+            const char* env_interleave = std::getenv("GLIMMER_ADMIT_INTERLEAVE_CHUNKS");
+            const char* env_prompt_cap = std::getenv("GLIMMER_MAX_ADMIT_PROMPT_TOKENS");
+            if (!resolve_admit_policy_value(admit_interleave_chunks, env_interleave,
+                                            policy.interleave_chunks)) {
+                std::cerr << "Invalid GLIMMER_ADMIT_INTERLEAVE_CHUNKS value: '"
+                          << env_interleave << "' (expected an integer >= 0)\n";
+                return 2;
             }
-            if (policy.max_prompt_tokens == 0) {
-                if (const char* e = std::getenv("GLIMMER_MAX_ADMIT_PROMPT_TOKENS")) {
-                    policy.max_prompt_tokens = static_cast<size_t>(std::strtoull(e, nullptr, 10));
-                }
+            if (!resolve_admit_policy_value(max_admit_prompt_tokens, env_prompt_cap,
+                                            policy.max_prompt_tokens)) {
+                std::cerr << "Invalid GLIMMER_MAX_ADMIT_PROMPT_TOKENS value: '"
+                          << env_prompt_cap << "' (expected an integer >= 0)\n";
+                return 2;
             }
             engine.set_admit_policy(policy);
         }

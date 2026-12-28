@@ -52,6 +52,7 @@ using strata::glimmer::parse_spec_mode;
 using strata::glimmer::parse_tc16_bm;
 using strata::glimmer::parse_tiles70_warps;
 using strata::glimmer::make_stage_pipeline_plan;
+using strata::glimmer::resolve_admit_policy_value;
 using strata::glimmer::solo_slot0_reclaim_allowed;
 
 // Compile-time checks prove pure-host constexpr friendliness.
@@ -678,6 +679,38 @@ void test_solo_slot0_reclaim_guard() {
     }
 }
 
+void test_admission_env_strict() {
+    // resolve_admit_policy_value: CLI priority, strict env parsing, 0 default.
+    std::size_t out = 12345;
+
+    // Unset / empty env: policy default 0 (bit-identical to the historical path).
+    CHECK(resolve_admit_policy_value(0, nullptr, out));
+    CHECK(out == 0);
+    CHECK(resolve_admit_policy_value(0, "", out));
+    CHECK(out == 0);
+
+    // Valid values.
+    CHECK(resolve_admit_policy_value(0, "0", out) && out == 0);
+    CHECK(resolve_admit_policy_value(0, "8", out) && out == 8);
+    CHECK(resolve_admit_policy_value(0, "2048", out) && out == 2048);
+    CHECK(resolve_admit_policy_value(0, "+8", out) && out == 8);
+
+    // Garbage the old raw strtoull path silently swallowed (or wrapped) fails.
+    CHECK(!resolve_admit_policy_value(0, "-1", out));   // would wrap to ULLONG_MAX
+    CHECK(!resolve_admit_policy_value(0, "8x", out));   // would silently yield 8
+    CHECK(!resolve_admit_policy_value(0, "abc", out));  // would silently yield 0
+    CHECK(!resolve_admit_policy_value(0, " 8", out));
+    CHECK(!resolve_admit_policy_value(0, "8 ", out));
+    CHECK(!resolve_admit_policy_value(0, "true", out));
+    CHECK(!resolve_admit_policy_value(0, "2147483648", out));           // > INT_MAX
+    CHECK(!resolve_admit_policy_value(0, "99999999999999999999", out)); // overflow
+
+    // CLI wins over env; env is consulted only when the CLI value is 0.
+    CHECK(resolve_admit_policy_value(8, "2048", out) && out == 8);
+    CHECK(resolve_admit_policy_value(2048, "-1", out) && out == 2048);
+    CHECK(resolve_admit_policy_value(1, nullptr, out) && out == 1);
+}
+
 } // namespace
 
 int main() {
@@ -704,6 +737,7 @@ int main() {
     bad += run("sm86_tristate_and_int8_prefill", test_sm86_tristate_and_int8_prefill);
     bad += run("admission_policy", test_admission_policy);
     bad += run("solo_slot0_reclaim_guard", test_solo_slot0_reclaim_guard);
+    bad += run("admission_env_strict", test_admission_env_strict);
     bad += run("from_process_env_smoke", test_from_process_env_smoke);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,

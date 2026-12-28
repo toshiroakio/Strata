@@ -31,9 +31,12 @@
 // The policy core below is pure host logic and is unit-tested in
 // engine/tests/glimmer_runtime_flags_test.cpp.
 
+#include "glimmer_runtime_flags.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 
 namespace strata {
 namespace glimmer {
@@ -80,6 +83,31 @@ inline bool solo_slot0_reclaim_allowed(int failing_slot, bool slot0_active,
                                        int admit_in_progress_slot) noexcept {
     return failing_slot != 0 && !slot0_active && slot0_active_pages > 0 &&
            admit_in_progress_slot != 0;
+}
+
+// Resolve one admission-policy field from CLI + env (glimmer_main.cpp):
+//  - cli_value > 0 wins: the CLI flags take priority over the env vars;
+//  - unset or empty env falls back to 0, the policy default (bit-identical to
+//    the historical path);
+//  - any other env value must parse strictly as a base-10 integer in
+//    [0, INT_MAX] (parse_env_int_strict); on failure the caller must reject it
+//    like an invalid CLI argument instead of swallowing garbage.
+inline bool resolve_admit_policy_value(int cli_value, const char* env_value,
+                                       std::size_t& out) noexcept {
+    if (cli_value > 0) {
+        out = static_cast<std::size_t>(cli_value);
+        return true;
+    }
+    if (env_value == nullptr || env_value[0] == '\0') {
+        out = 0;
+        return true;
+    }
+    int parsed = 0;
+    if (!parse_env_int_strict(env_value, 0, std::numeric_limits<int>::max(), parsed)) {
+        return false;
+    }
+    out = static_cast<std::size_t>(parsed);
+    return true;
 }
 
 } // namespace glimmer
