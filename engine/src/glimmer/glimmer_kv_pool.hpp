@@ -146,7 +146,7 @@ struct SharedKvPageCore {
     uint64_t radix_bound_pages = 0;            // pages actually retained for reuse
     uint64_t radix_exact_mismatches = 0;       // hash matched, exact token page did not
     uint64_t radix_published_pages = 0;        // all published pages, including publish-only
-    uint64_t radix_read_ready_pages = 0;       // pages with exact token snapshots for reads
+    uint64_t radix_read_ready_published_pages = 0;       // pages with exact token snapshots for reads
     uint64_t evict_ops = 0;
     uint64_t evicted_pages = 0;
 
@@ -187,7 +187,7 @@ struct SharedKvPageCore {
         radix_bound_pages = 0;
         radix_exact_mismatches = 0;
         radix_published_pages = 0;
-        radix_read_ready_pages = 0;
+        radix_read_ready_published_pages = 0;
         evict_ops = 0;
         evicted_pages = 0;
     }
@@ -452,7 +452,7 @@ struct SharedKvPageCore {
             parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
         }
         radix_published_pages += static_cast<uint64_t>(inserted);
-        if (retain_exact_tokens) radix_read_ready_pages += static_cast<uint64_t>(inserted);
+        if (retain_exact_tokens) radix_read_ready_published_pages += static_cast<uint64_t>(inserted);
         return inserted;
     }
 
