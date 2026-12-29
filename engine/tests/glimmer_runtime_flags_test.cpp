@@ -717,14 +717,15 @@ void test_admission_env_strict() {
 }
 
 void test_batch_radix_exact_tokens_and_swa_boundary() {
-    // Radix may reuse only whole global pages before the SWA replay window.
-    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(124, 8192, 2304) == 5888);
-    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(80, 8192, 2304) == 5120);
-    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 2368, 2304) == 64);
-    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 2367, 2304) == 0);
-    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 2304, 2304) == 0);
-    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(0, 8192, 2304) == 0);
-    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 8192, -1) == 0);
+    // Checkpoints are page-aligned and leave the final prompt token for logits.
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(8192) == 8128);
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(8193) == 8192);
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(2368) == 2304);
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(2367) == 2304);
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(65) == 64);
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(64) == 0);
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(1) == 0);
+    CHECK(strata::glimmer::radix_swa_checkpoint_tokens(8192, 0) == 0);
 
     // Pool-level regression: image digests isolate keys and exact token snapshots
     // prevent a hash-only collision from binding an unrelated physical KV page.
@@ -737,7 +738,7 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     for (int i = 0; i < 128; ++i) tokens[static_cast<std::size_t>(i)] = i * 17 + 3;
     const uint64_t image_a[2] = {0x1111222233334444ull, 0ull};
     const uint64_t image_b[2] = {0x9999aaaabbbbccccull, 0ull};
-    CHECK(pool.publish_radix_prefix(0, tokens.data(), 128, image_a) == 2);
+    CHECK(pool.publish_radix_prefix(0, tokens.data(), 128, image_a, true) == 2);
     pool.release_from(0, 0); // Keep only the Radix cache pin.
 
     CHECK(pool.match_and_bind_radix_prefix(1, tokens.data(), 128, image_b) == 0);
@@ -762,8 +763,14 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     CHECK(pool.radix_map.empty());
     CHECK(pool.radix_tokens.empty());
     CHECK(pool.radix_lookup_requests == 4);
-    CHECK(pool.radix_lookup_hit_requests == 2);
+    // Page matching alone is not a request hit: the engine records a hit only
+    // after the matching SWA checkpoint has also been restored successfully.
+    CHECK(pool.radix_lookup_hit_requests == 0);
+    CHECK(pool.radix_bound_pages == 0);
+    CHECK(pool.radix_matched_pages == 4);
+    CHECK(pool.radix_chain_miss_requests == 2);
     CHECK(pool.radix_published_pages == 2);
+    CHECK(pool.radix_read_ready_pages == 2);
 
     // The disabled/default publish-only mode must not retain exact token pages;
     // a later read fails closed rather than binding a hash-only cache entry.
@@ -775,6 +782,49 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     CHECK(publish_only.radix_tokens.empty());
     CHECK(publish_only.match_and_bind_radix_prefix(1, one_page.data(), 64) == 0);
     CHECK(publish_only.radix_exact_mismatches == 1);
+}
+
+void test_radix_cow_and_active_eviction_lifetime() {
+    SharedKvPageCore pool;
+    pool.init(3, 2, 2, 64);
+    CHECK(pool.prepare_write(0, 0, 64).ok);
+
+    std::vector<int32_t> tokens(64);
+    for (int i = 0; i < 64; ++i) tokens[static_cast<std::size_t>(i)] = i + 101;
+    CHECK(pool.publish_radix_prefix(0, tokens.data(), 64, nullptr, true) == 1);
+    const int32_t cached_page = pool.slot_pt(0)[0];
+    CHECK(cached_page >= 0);
+    CHECK(pool.refcount[static_cast<std::size_t>(cached_page)] == 2);
+    pool.release_from(0, 0);
+    CHECK(pool.refcount[static_cast<std::size_t>(cached_page)] == 1);
+
+    CHECK(pool.match_and_bind_radix_prefix(1, tokens.data(), 64) == 1);
+    CHECK(pool.refcount[static_cast<std::size_t>(cached_page)] == 2);
+    // An active bind is not eligible for eviction while the slot owns a ref.
+    CHECK(pool.evict_idle_cached(1) == 0);
+    CHECK(pool.radix_map.size() == 1);
+
+    // Partial write into a cache-owned page must CoW before mutation.
+    const KvPrepareResult cow = pool.prepare_write(1, 0, 1);
+    CHECK(cow.ok);
+    CHECK(cow.cow_copies.size() == 1);
+    CHECK(cow.cow_copies[0].src == cached_page);
+    const int32_t private_page = pool.slot_pt(1)[0];
+    CHECK(private_page >= 0 && private_page != cached_page);
+    CHECK(pool.refcount[static_cast<std::size_t>(cached_page)] == 1);
+    CHECK(pool.refcount[static_cast<std::size_t>(private_page)] == 1);
+
+    // Once CoW leaves only the cache pin, eviction may retire the old page;
+    // the slot's private copy remains intact and releasable.
+    CHECK(pool.evict_idle_cached(1) == 1);
+    CHECK(pool.radix_map.empty());
+    CHECK(pool.radix_tokens.empty());
+    CHECK(pool.refcount[static_cast<std::size_t>(private_page)] == 1);
+    pool.release_from(1, 0); // cancel/finish release path
+    CHECK(pool.active_pages[1] == 0);
+    CHECK(pool.refcount[static_cast<std::size_t>(private_page)] == 0);
+    CHECK(pool.used_pages == 0);
+    CHECK(pool.free_pages() == 3);
 }
 
 } // namespace
@@ -805,6 +855,7 @@ int main() {
     bad += run("solo_slot0_reclaim_guard", test_solo_slot0_reclaim_guard);
     bad += run("admission_env_strict", test_admission_env_strict);
     bad += run("batch_radix_exact_tokens_and_swa_boundary", test_batch_radix_exact_tokens_and_swa_boundary);
+    bad += run("radix_cow_and_active_eviction_lifetime", test_radix_cow_and_active_eviction_lifetime);
     bad += run("from_process_env_smoke", test_from_process_env_smoke);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,
