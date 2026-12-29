@@ -8723,7 +8723,7 @@ struct GlimmerEngine::Impl {
                 std::fprintf(stderr,
                              "[glimmer] batch-radix publish slot=%d pages=%lld total_published_pages=%llu "
                              "read_ready_pages=%llu lookup_requests=%llu hit_requests=%llu "
-                             "bound_pages=%llu checkpoint_misses=%llu\\n",
+                             "bound_pages=%llu checkpoint_misses=%llu\n",
                              slot, static_cast<long long>(published_pages),
                              static_cast<unsigned long long>(kv_pool.radix_published_pages),
                              static_cast<unsigned long long>(kv_pool.radix_read_ready_pages),
