@@ -7613,7 +7613,7 @@ struct GlimmerEngine::Impl {
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr,
                          "[glimmer] batch-radix SWA checkpoint skipped: host allocation failed "
-                         "slot=%d prefix_tokens=%d\\n",
+                         "slot=%d prefix_tokens=%d\n",
                          slot, checkpoint_tokens);
             return false;
         }
@@ -7631,7 +7631,7 @@ struct GlimmerEngine::Impl {
         if (total_bytes > kMaxBatchRadixSwaSnapshotBytes) {
             std::fprintf(stderr,
                          "[glimmer] batch-radix SWA checkpoint skipped: bytes=%zu exceeds_cap=%zu "
-                         "slot=%d prefix_tokens=%d\\n",
+                         "slot=%d prefix_tokens=%d\n",
                          total_bytes, kMaxBatchRadixSwaSnapshotBytes, slot, checkpoint_tokens);
             return false;
         }
@@ -7646,7 +7646,7 @@ struct GlimmerEngine::Impl {
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr,
                          "[glimmer] batch-radix SWA checkpoint skipped: %zu-byte host allocation failed "
-                         "slot=%d prefix_tokens=%d\\n",
+                         "slot=%d prefix_tokens=%d\n",
                          total_bytes, slot, checkpoint_tokens);
             return false;
         }
@@ -7678,7 +7678,7 @@ struct GlimmerEngine::Impl {
         batch_radix_swa_snapshot = std::move(next);
         std::fprintf(stderr,
                      "[glimmer] batch-radix SWA checkpoint saved slot=%d prefix_tokens=%d "
-                     "ring_cap=%d bytes=%zu\\n",
+                     "ring_cap=%d bytes=%zu\n",
                      slot, checkpoint_tokens, batch_swa_cap, total_bytes);
         return true;
     }
@@ -8605,7 +8605,7 @@ struct GlimmerEngine::Impl {
                          "matched_pages=%lld bound_pages=%lld reused_tokens=%d reuse_pct=%.2f "
                          "replay_tokens=%d lookup_requests=%llu hit_requests=%llu request_hit_rate_pct=%.2f "
                          "matched_pages_total=%llu bound_pages_total=%llu chain_miss_requests=%llu "
-                         "checkpoint_miss_requests=%llu exact_mismatches=%llu reason=%s image_digest=text-only\\n",
+                         "checkpoint_miss_requests=%llu exact_mismatches=%llu reason=%s image_digest=text-only\n",
                          slot, n_prompt, radix_checkpoint_tokens,
                          static_cast<long long>(matched_pages), static_cast<long long>(bound_pages),
                          reused, reuse_pct, n_prompt - reused,
