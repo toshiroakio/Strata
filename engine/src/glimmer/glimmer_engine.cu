@@ -7633,20 +7633,12 @@ struct GlimmerEngine::Impl {
             // be in flight; never recycle them after a failed stream sync.
         }
         const uint64_t defer_fence = streams_synchronized ? 0 : batch_fence;
-        try {
-            kv_pool.release_from(slot, 0, defer_fence);
-            // Drop idle cache pins after a failed admission. Other active slots
-            // retain their own references and remain protected by refcount > 1.
-            kv_pool.evict_idle_cached(kv_pool.total_pages, defer_fence);
-            if (streams_synchronized) kv_pool.complete_release(batch_fence);
-        } catch (...) {
-            // A cleanup failure must not mask the original CUDA exception.
-        }
-        st.all_tokens.clear();
-        st.pen_hist.clear();
-        st.swa_oldest = 0;
-        st.pos = 0;
-        st.generated = 0;
+        cleanup_failed_batch_slot_refs(kv_pool, slot, st, defer_fence);
+        if (streams_synchronized) kv_pool.complete_release(batch_fence);
+
+        // A failed CUDA path invalidates the shared read checkpoint. Restore uses
+        // synchronous host-source copies, so the buffer is safe to retire even
+        // when the subsequent device-stream synchronization reports an error.
         try {
             std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
             batch_radix_swa_snapshot.clear();
