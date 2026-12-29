@@ -517,11 +517,13 @@ struct SharedKvPageCore {
         return static_cast<int64_t>(matched.size());
     }
 
-    // Evict unreferenced Radix cache entries (refcount == 1, owned only by cache) until `need_pages` free.
-    int64_t evict_idle_cached(int64_t need_pages, uint64_t defer_fence = 0) {
-        if (need_pages <= 0) return 0;
+    // Evict unreferenced Radix cache entries (refcount == 1, owned only by cache)
+    // until at least `min_free_pages` are available on free_list. This is a target
+    // free-page count, not the number of cache entries to evict.
+    int64_t evict_idle_cached(int64_t min_free_pages, uint64_t defer_fence = 0) {
+        if (min_free_pages <= 0) return 0;
         int64_t freed = 0;
-        for (auto it = radix_map.begin(); it != radix_map.end() && free_pages() < need_pages;) {
+        for (auto it = radix_map.begin(); it != radix_map.end() && free_pages() < min_free_pages;) {
             const int32_t phys = it->second;
             if (phys >= 0 && static_cast<size_t>(phys) < refcount.size() &&
                 refcount[static_cast<size_t>(phys)] == 1u) {
