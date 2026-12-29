@@ -8605,9 +8605,27 @@ struct GlimmerEngine::Impl {
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
+        const int radix_new_checkpoint_tokens = batch_radix_read_active
+            ? static_cast<int>(radix_swa_checkpoint_tokens(n_prompt)) : 0;
+        bool radix_checkpoint_saved = radix_checkpoint_restored &&
+                                     radix_new_checkpoint_tokens == radix_checkpoint_tokens;
+        if (radix_new_checkpoint_tokens > 0 &&
+            radix_new_checkpoint_tokens <= reused && !radix_checkpoint_saved) {
+            // A pre-existing slot-prefix share may have advanced beyond the
+            // chosen checkpoint. Its ring still contains this exact prefix.
+            radix_checkpoint_saved = capture_batch_radix_swa_snapshot(
+                slot, prompt_ids, radix_new_checkpoint_tokens);
+        }
+
         int prefill_chunks_run = 0;
-        for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
-            const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
+        for (int off = reused; off < prefix_end;) {
+            int chunk = std::min(batch_prefill_chunk, prefix_end - off);
+            // Capture on an exact 64-token boundary even when the regular batch
+            // chunk does not end there; this is the state that Radix will resume.
+            if (!radix_checkpoint_saved && radix_new_checkpoint_tokens > off &&
+                radix_new_checkpoint_tokens < off + chunk) {
+                chunk = radix_new_checkpoint_tokens - off;
+            }
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 // The paged forward traverses every owning GPU; retire pages only
@@ -8620,6 +8638,12 @@ struct GlimmerEngine::Impl {
                 st.active = false;
                 return false;
             }
+            const int next_off = off + chunk;
+            if (!radix_checkpoint_saved && radix_new_checkpoint_tokens > 0 &&
+                next_off == radix_new_checkpoint_tokens) {
+                radix_checkpoint_saved = capture_batch_radix_swa_snapshot(
+                    slot, prompt_ids, radix_new_checkpoint_tokens);
+            }
             // Slot fairness (opt-in, glimmer_admission.hpp): yield between prefill
             // chunks so the serving thread can run decode steps for the OTHER active
             // slots; one huge prompt then cannot starve them (0.0 tok/s). The slot
@@ -8630,6 +8654,7 @@ struct GlimmerEngine::Impl {
             if (admit_yield_hook_ && admit_policy_.should_yield(static_cast<size_t>(prefill_chunks_run))) {
                 admit_yield_hook_(slot);
             }
+            off = next_off;
         }
         {
             const LogitMode lm = greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw;
