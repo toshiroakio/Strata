@@ -806,8 +806,10 @@ void test_radix_cow_and_active_eviction_lifetime() {
 
     CHECK(pool.match_and_bind_radix_prefix(1, tokens.data(), 64) == 1);
     CHECK(pool.refcount[static_cast<std::size_t>(cached_page)] == 2);
-    // An active bind is not eligible for eviction while the slot owns a ref.
-    CHECK(pool.evict_idle_cached(1) == 0);
+    // Two pages are currently free. Demand one additional page to force an
+    // eviction scan; the active slot ref must protect the cached page.
+    CHECK(pool.free_pages() == 2);
+    CHECK(pool.evict_idle_cached(3) == 0);
     CHECK(pool.radix_map.size() == 1);
 
     // Partial write into a cache-owned page must CoW before mutation.
@@ -820,9 +822,11 @@ void test_radix_cow_and_active_eviction_lifetime() {
     CHECK(pool.refcount[static_cast<std::size_t>(cached_page)] == 1);
     CHECK(pool.refcount[static_cast<std::size_t>(private_page)] == 1);
 
-    // Once CoW leaves only the cache pin, eviction may retire the old page;
-    // the slot's private copy remains intact and releasable.
-    CHECK(pool.evict_idle_cached(1) == 1);
+    // Once CoW leaves only the cache pin, request one page beyond the
+    // current free-list size; eviction may retire the old page while preserving
+    // the slot's private copy.
+    CHECK(pool.free_pages() == 1);
+    CHECK(pool.evict_idle_cached(2) == 1);
     CHECK(pool.radix_map.empty());
     CHECK(pool.radix_tokens.empty());
     CHECK(pool.refcount[static_cast<std::size_t>(private_page)] == 1);
