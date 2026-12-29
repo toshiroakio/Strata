@@ -8383,6 +8383,44 @@ struct GlimmerEngine::Impl {
                 reused = 0;
             }
         }
+        // Optional Radix fallback for prompts whose SWA window is longer than
+        // the active-slot sharing limit. The cache stores global KV only; replay
+        // the complete tail window so this slot's FP16 SWA ring is rebuilt locally.
+        if (reused == 0 && flags.batch_radix_read &&
+            n_prompt >= batch_swa_cap + static_cast<int>(kKvPageTokens)) {
+            // BGEN currently carries text token IDs only. If multimodal batch
+            // admission is added, its per-page image digests must be passed here.
+            const int64_t matched_pages = kv_pool.match_and_bind_radix_prefix(
+                slot, prompt_ids.data(), n_prompt, nullptr, batch_fence);
+            const int64_t safe_reuse_tokens = radix_swa_safe_reuse_tokens(
+                matched_pages, n_prompt, batch_swa_cap, kKvPageTokens);
+            const int64_t keep_pages = safe_reuse_tokens / kKvPageTokens;
+            if (keep_pages > 0) {
+                // Keep only global pages before the SWA replay window. Matched
+                // suffix pages remain pinned by Radix and will be overwritten
+                // by the normal chunked prefill path below.
+                kv_pool.release_from(slot, keep_pages, batch_fence);
+                if (kv_pool.pending_release_pages > 0) {
+                    sync_all_gpu_streams();
+                    kv_pool.complete_release(batch_fence);
+                }
+                upload_slot_page_table_range(slot, 0, keep_pages - 1);
+                reused = static_cast<int>(safe_reuse_tokens);
+                out_reused_tokens = reused;
+            }
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix lookup slot=%d matched_pages=%lld reused_tokens=%d "
+                         "replay_tokens=%d lookup_requests=%llu hit_requests=%llu page_hits=%llu "
+                         "page_misses=%llu exact_mismatches=%llu image_digest=text-only\n",
+                         slot, static_cast<long long>(matched_pages), reused,
+                         n_prompt - reused,
+                         static_cast<unsigned long long>(kv_pool.radix_lookup_requests),
+                         static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests),
+                         static_cast<unsigned long long>(kv_pool.radix_hits),
+                         static_cast<unsigned long long>(kv_pool.radix_misses),
+                         static_cast<unsigned long long>(kv_pool.radix_exact_mismatches));
+        }
+
         if (reused == 0) {
             kv_pool.release_from(slot, 0, batch_fence);
             sync_all_gpu_streams();
@@ -8451,9 +8489,21 @@ struct GlimmerEngine::Impl {
         }
         if (pen_on) st.pen_hist.push_back(tok);
 
-        // Publish immutable full prompt pages into Radix prefix cache.
+        // Publish immutable full prompt pages into Radix prefix cache. Exact
+        // token snapshots are retained only when the opt-in read path is enabled,
+        // keeping the historical publish-only host-memory cost by default.
         if (n_prompt >= 64) {
-            kv_pool.publish_radix_prefix(slot, prompt_ids.data(), n_prompt);
+            const int64_t published_pages = kv_pool.publish_radix_prefix(
+                slot, prompt_ids.data(), n_prompt, nullptr, flags.batch_radix_read);
+            if (flags.batch_radix_read) {
+                std::fprintf(stderr,
+                             "[glimmer] batch-radix publish slot=%d pages=%lld total_published=%llu "
+                             "lookups=%llu hit_requests=%llu\n",
+                             slot, static_cast<long long>(published_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_published_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_lookup_requests),
+                             static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests));
+            }
         }
 
         st.all_tokens = prompt_ids;
