@@ -211,6 +211,7 @@ void test_defaults() {
     CHECK(!f.kvq_tc_split && f.kvq_tc_split_override == -1);
     CHECK(!f.sm86_int8_prefill);
     CHECK(!f.batch_sync_consolidate);
+    CHECK(!f.batch_radix_read);
     CHECK(!f.volta_paged_splitk);
     CHECK(!f.stage_pipeline);
     CHECK(!f.stage_graphs);
@@ -257,6 +258,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_KVQ_TC_SPLIT", "true"},
         {"GLIMMER_SM86_INT8_PREFILL", "1"},
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
+        {"GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ", "ON"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_GRAPHS", "ON"},
@@ -300,6 +302,7 @@ void test_all_env_vars_parsed() {
     CHECK(f.kvq_tc_split && f.kvq_tc_split_override == 1);
     CHECK(f.sm86_int8_prefill);
     CHECK(f.batch_sync_consolidate);
+    CHECK(f.batch_radix_read);
     CHECK(f.volta_paged_splitk);
     CHECK(f.stage_pipeline);
     CHECK(f.stage_graphs);
@@ -326,6 +329,7 @@ void test_bad_bool_words_and_vision_modes() {
         {"NCXV_THREADS", "0"},
         {"GLIMMER_VISION_GPU_FAST", "false"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "false"},
+        {"GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ", "false"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "false"},
         {"GLIMMER_VISION_GPU_RESIDENT", "true"},
         {"GLIMMER_DRAFT_DEVICE", "0"},
@@ -341,6 +345,7 @@ void test_bad_bool_words_and_vision_modes() {
     CHECK(f.ncxv_threads == 0 && f.ncxv_threads_invalid);
     CHECK(f.vision_fast_mode() == VisionFastMode::Off);
     CHECK(!f.stage_pipeline);
+    CHECK(!f.batch_radix_read);
     CHECK(f.draft_device == DraftDevicePref::Dev0);
 
     // Stream2Slot mode when fast=1 and resident=0.
@@ -711,6 +716,56 @@ void test_admission_env_strict() {
     CHECK(resolve_admit_policy_value(1, nullptr, out) && out == 1);
 }
 
+void test_batch_radix_exact_tokens_and_swa_boundary() {
+    // Radix may reuse only whole global pages before the SWA replay window.
+    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(124, 8192, 2304) == 5888);
+    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(80, 8192, 2304) == 5120);
+    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 2368, 2304) == 64);
+    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 2367, 2304) == 0);
+    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 2304, 2304) == 0);
+    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(0, 8192, 2304) == 0);
+    CHECK(strata::glimmer::radix_swa_safe_reuse_tokens(64, 8192, -1) == 0);
+
+    // Pool-level regression: image digests isolate keys and exact token snapshots
+    // prevent a hash-only collision from binding an unrelated physical KV page.
+    SharedKvPageCore pool;
+    pool.init(4, 2, 4, 64);
+    const KvPrepareResult alloc = pool.prepare_write(0, 0, 128);
+    CHECK(alloc.ok);
+
+    std::vector<int32_t> tokens(128);
+    for (int i = 0; i < 128; ++i) tokens[static_cast<std::size_t>(i)] = i * 17 + 3;
+    const uint64_t image_a[2] = {0x1111222233334444ull, 0ull};
+    const uint64_t image_b[2] = {0x9999aaaabbbbccccull, 0ull};
+    CHECK(pool.publish_radix_prefix(0, tokens.data(), 128, image_a) == 2);
+    pool.release_from(0, 0); // Keep only the Radix cache pin.
+
+    CHECK(pool.match_and_bind_radix_prefix(1, tokens.data(), 128, image_b) == 0);
+    CHECK(pool.match_and_bind_radix_prefix(1, tokens.data(), 128, image_a) == 2);
+    pool.release_from(1, 0);
+
+    const strata::glimmer::KvPageHashKey first_key{
+        0, strata::glimmer::fnv1a_hash_tokens(tokens.data(), 64), image_a[0]};
+    auto token_it = pool.radix_tokens.find(first_key);
+    CHECK(token_it != pool.radix_tokens.end());
+    if (token_it != pool.radix_tokens.end()) {
+        const int32_t saved = token_it->second[0];
+        token_it->second[0] ^= 0x7fff; // Preserve the key/hash, corrupt only the snapshot.
+        CHECK(pool.match_and_bind_radix_prefix(1, tokens.data(), 128, image_a) == 0);
+        CHECK(pool.radix_exact_mismatches == 1);
+        token_it->second[0] = saved;
+    }
+    CHECK(pool.match_and_bind_radix_prefix(1, tokens.data(), 128, image_a) == 2);
+    pool.release_from(1, 0);
+
+    CHECK(pool.evict_idle_cached(4) == 2);
+    CHECK(pool.radix_map.empty());
+    CHECK(pool.radix_tokens.empty());
+    CHECK(pool.radix_lookup_requests == 4);
+    CHECK(pool.radix_lookup_hit_requests == 2);
+    CHECK(pool.radix_published_pages == 2);
+}
+
 } // namespace
 
 int main() {
@@ -738,6 +793,7 @@ int main() {
     bad += run("admission_policy", test_admission_policy);
     bad += run("solo_slot0_reclaim_guard", test_solo_slot0_reclaim_guard);
     bad += run("admission_env_strict", test_admission_env_strict);
+    bad += run("batch_radix_exact_tokens_and_swa_boundary", test_batch_radix_exact_tokens_and_swa_boundary);
     bad += run("from_process_env_smoke", test_from_process_env_smoke);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,
