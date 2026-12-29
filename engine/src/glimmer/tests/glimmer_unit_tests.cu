@@ -3255,7 +3255,7 @@ static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
         for (int i = 0; i < 128; ++i) toks[i] = i + 1;
         const uint64_t imgA[2] = {0x1111ULL, 0ULL};
         const uint64_t imgB[2] = {0x2222ULL, 0ULL};
-        CHECK_EQ(pool.publish_radix_prefix(0, toks.data(), 128, imgA), 2, "publish_radix_prefix failed");
+        CHECK_EQ(pool.publish_radix_prefix(0, toks.data(), 128, imgA, true), 2, "publish_radix_prefix failed");
         CHECK_EQ(pool.match_and_bind_radix_prefix(2, toks.data(), 128, imgB), 0,
                  "Different image digest must NEVER alias cached prefix");
         CHECK_EQ(pool.match_and_bind_radix_prefix(2, toks.data(), 128, imgA), 2,
