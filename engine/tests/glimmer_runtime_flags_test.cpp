@@ -764,6 +764,17 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     CHECK(pool.radix_lookup_requests == 4);
     CHECK(pool.radix_lookup_hit_requests == 2);
     CHECK(pool.radix_published_pages == 2);
+
+    // The disabled/default publish-only mode must not retain exact token pages;
+    // a later read fails closed rather than binding a hash-only cache entry.
+    SharedKvPageCore publish_only;
+    publish_only.init(2, 2, 2, 64);
+    CHECK(publish_only.prepare_write(0, 0, 64).ok);
+    std::vector<int32_t> one_page(tokens.begin(), tokens.begin() + 64);
+    CHECK(publish_only.publish_radix_prefix(0, one_page.data(), 64, nullptr, false) == 1);
+    CHECK(publish_only.radix_tokens.empty());
+    CHECK(publish_only.match_and_bind_radix_prefix(1, one_page.data(), 64) == 0);
+    CHECK(publish_only.radix_exact_mismatches == 1);
 }
 
 } // namespace
