@@ -1533,6 +1533,9 @@ struct GlimmerEngine::Impl {
     TieredKvTracker tiered_kv;
     uint64_t batch_fence = 1;
     std::vector<BatchSlotRuntime> batch_slots_state;
+    BatchRadixSwaSnapshot batch_radix_swa_snapshot;
+    mutable std::mutex batch_radix_swa_snapshot_mutex;
+    static constexpr size_t kMaxBatchRadixSwaSnapshotBytes = 256ull * 1024ull * 1024ull;
     PinnedBuf<int32_t> h_slot_ids;
     PinnedBuf<int32_t> h_slot_pos;
     PinnedBuf<int32_t> h_batch_tokens;
@@ -2104,10 +2107,10 @@ struct GlimmerEngine::Impl {
         global_kv_fmt = kv_mode_to_kernel_fmt(global_kv_mode);
 
         if (opts.swa_kv_mode != KvMode::Auto) {
-            swa_kv_mode = opts.swa_kv_mode;
+            set_swa_kv_mode(opts.swa_kv_mode);
         } else {
             // Honor planner auto SWA KV format (Q8_0 automatically at C >= 32 or high-C VRAM pressure).
-            swa_kv_mode = planner_fmt_to_kv_mode(plan.swa_kv_format);
+            set_swa_kv_mode(planner_fmt_to_kv_mode(plan.swa_kv_format));
         }
         swa_kv_fmt = kv_mode_to_kernel_fmt(swa_kv_mode);
 
@@ -3336,6 +3339,7 @@ struct GlimmerEngine::Impl {
             if (ws[d].copy_out_stream) cudaStreamSynchronize(ws[d].copy_out_stream);
             if (ws[d].copy_in_stream) cudaStreamSynchronize(ws[d].copy_in_stream);
         }
+        clear_batch_radix_swa_snapshot();
         cudaSetDevice(0);
         cond_loop.reset();
         if (graph_verify16_raw) { cudaGraphDestroy(graph_verify16_raw); graph_verify16_raw = nullptr; }
@@ -7564,6 +7568,270 @@ struct GlimmerEngine::Impl {
         return true;
     }
 
+    void clear_batch_radix_swa_snapshot_for_slot(int slot,
+                                                   bool streams_already_synchronized = false) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
+            if (!batch_radix_swa_snapshot.valid() ||
+                batch_radix_swa_snapshot.owner_slot != slot) return;
+            // Host-to-device restore copies are synchronous, so the snapshot
+            // pointer is no longer used when restore returns. Still drain all
+            // streams at slot teardown before discarding the checkpoint.
+            if (!streams_already_synchronized) {
+                try {
+                    sync_all_gpu_streams();
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[glimmer] batch-radix SWA stream sync failed during slot teardown=%d\n",
+                                 slot);
+                }
+            }
+            batch_radix_swa_snapshot.clear();
+        } catch (...) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA snapshot clear failed for slot=%d\n",
+                         slot);
+        }
+    }
+
+    void clear_batch_radix_swa_snapshot() noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
+            if (batch_radix_swa_snapshot.valid()) {
+                try {
+                    sync_all_gpu_streams();
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[glimmer] batch-radix SWA stream sync failed during teardown\n");
+                }
+            }
+            batch_radix_swa_snapshot.clear();
+        } catch (...) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA snapshot clear failed during teardown\n");
+        }
+    }
+
+    void set_swa_kv_mode(KvMode mode) {
+        std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
+        if (swa_kv_mode != mode && batch_radix_swa_snapshot.valid()) {
+            sync_all_gpu_streams();
+            batch_radix_swa_snapshot.clear();
+        }
+        swa_kv_mode = mode;
+    }
+
+    void cleanup_failed_batch_admission(int slot) noexcept {
+        if (slot < 0 || slot >= parallel_slots) return;
+        auto& st = batch_slots_state[static_cast<size_t>(slot)];
+        st.active = false;
+        bool streams_synchronized = false;
+        try {
+            sync_all_gpu_streams();
+            streams_synchronized = true;
+        } catch (...) {
+            // Keep pages quarantined behind the current fence if DMA may still
+            // be in flight; never recycle them after a failed stream sync.
+        }
+        const uint64_t defer_fence = streams_synchronized ? 0 : batch_fence;
+        cleanup_failed_batch_slot_refs(kv_pool, slot, st, defer_fence);
+        if (streams_synchronized) kv_pool.complete_release(batch_fence);
+
+        // A failed CUDA path invalidates the shared read checkpoint. Restore uses
+        // synchronous host-source copies, so the buffer is safe to retire even
+        // when the subsequent device-stream synchronization reports an error.
+        try {
+            std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
+            batch_radix_swa_snapshot.clear();
+        } catch (...) {
+        }
+    }
+
+    bool batch_radix_snapshot_matches(const std::vector<int32_t>& prompt_ids,
+                                      int& out_checkpoint_tokens) const {
+        std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
+        out_checkpoint_tokens = 0;
+        const auto& snap = batch_radix_swa_snapshot;
+        if (!snap.valid() || snap.ring_cap != batch_swa_cap ||
+            snap.swa_mode_id != static_cast<int>(swa_kv_mode) ||
+            snap.prefix_tokens.size() > prompt_ids.size()) return false;
+        const size_t n = snap.prefix_tokens.size();
+        if ((n % static_cast<size_t>(kKvPageTokens)) != 0 ||
+            !radix_swa_checkpoint_compatible(static_cast<int64_t>(n),
+                                             static_cast<int64_t>(prompt_ids.size()),
+                                             kKvPageTokens) ||
+            !std::equal(snap.prefix_tokens.begin(), snap.prefix_tokens.end(), prompt_ids.begin())) {
+            return false;
+        }
+        out_checkpoint_tokens = static_cast<int>(n);
+        return true;
+    }
+
+    bool capture_batch_radix_swa_snapshot(int slot, const std::vector<int32_t>& prompt_ids,
+                                          int checkpoint_tokens) {
+        std::lock_guard<std::mutex> snapshot_lock(batch_radix_swa_snapshot_mutex);
+        if (slot < 0 || slot >= parallel_slots || checkpoint_tokens <= 0 ||
+            checkpoint_tokens > static_cast<int>(prompt_ids.size()) ||
+            (checkpoint_tokens % static_cast<int>(kKvPageTokens)) != 0 ||
+            batch_swa_cap <= 0) return false;
+
+        const auto& cfg = model.cfg;
+        BatchRadixSwaSnapshot next;
+        next.ring_cap = batch_swa_cap;
+        next.owner_slot = slot;
+        next.swa_mode_id = static_cast<int>(swa_kv_mode);
+        try {
+            next.prefix_tokens.assign(prompt_ids.begin(),
+                                      prompt_ids.begin() + checkpoint_tokens);
+            next.k.resize(static_cast<size_t>(cfg.n_layers));
+            next.v.resize(static_cast<size_t>(cfg.n_layers));
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: host allocation failed "
+                         "slot=%d prefix_tokens=%d\n",
+                         slot, checkpoint_tokens);
+            return false;
+        }
+
+        const size_t row_bytes = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t cap = static_cast<size_t>(batch_swa_cap);
+        if (row_bytes != 0 && cap > std::numeric_limits<size_t>::max() / row_bytes) return false;
+        const size_t layer_bytes = cap * row_bytes;
+        size_t total_bytes = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+            if (layer_bytes > (std::numeric_limits<size_t>::max() - total_bytes) / 2u) return false;
+            total_bytes += 2u * layer_bytes;
+        }
+        if (total_bytes > kMaxBatchRadixSwaSnapshotBytes) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: bytes=%zu exceeds_cap=%zu "
+                         "slot=%d prefix_tokens=%d\n",
+                         total_bytes, kMaxBatchRadixSwaSnapshotBytes, slot, checkpoint_tokens);
+            return false;
+        }
+        try {
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                next.k[static_cast<size_t>(l)].resize(layer_bytes);
+                next.v[static_cast<size_t>(l)].resize(layer_bytes);
+            }
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: %zu-byte host allocation failed "
+                         "slot=%d prefix_tokens=%d\n",
+                         total_bytes, slot, checkpoint_tokens);
+            return false;
+        }
+
+        const size_t retained_bytes = next.retained_capacity_bytes();
+        if (retained_bytes > kMaxBatchRadixSwaSnapshotBytes) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: retained_bytes=%zu exceeds_cap=%zu "
+                         "slot=%d prefix_tokens=%d\n",
+                         retained_bytes, kMaxBatchRadixSwaSnapshotBytes, slot, checkpoint_tokens);
+            return false;
+        }
+        next.bytes = retained_bytes;
+
+        // Snapshot only after all four device streams have completed the forward
+        // through this absolute position. The ring image is tied to prefix_tokens.
+        sync_all_gpu_streams();
+        const size_t slot_stride_bytes = layer_bytes;
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            auto& w = ws[dev];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (model.layers[static_cast<size_t>(l)].device != dev ||
+                    cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                const auto* src_k = static_cast<const uint8_t*>(w.batch_swa_k[static_cast<size_t>(l)]);
+                const auto* src_v = static_cast<const uint8_t*>(w.batch_swa_v[static_cast<size_t>(l)]);
+                auto& dst_k = next.k[static_cast<size_t>(l)];
+                auto& dst_v = next.v[static_cast<size_t>(l)];
+                if (!src_k || !src_v || dst_k.size() != layer_bytes || dst_v.size() != layer_bytes) {
+                    return false;
+                }
+                const size_t src_off = static_cast<size_t>(slot) * slot_stride_bytes;
+                const size_t valid_rows = std::min(cap, static_cast<size_t>(checkpoint_tokens));
+                const size_t valid_bytes = valid_rows * row_bytes;
+                // The sources are CUDA device pointers: zero the host-only tail,
+                // then copy only the valid rows with an explicit D2H transfer.
+                std::fill(dst_k.begin(), dst_k.end(), 0u);
+                std::fill(dst_v.begin(), dst_v.end(), 0u);
+                if (valid_bytes > 0) {
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(dst_k.data(), src_k + src_off,
+                                                  valid_bytes, cudaMemcpyDeviceToHost));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(dst_v.data(), src_v + src_off,
+                                                  valid_bytes, cudaMemcpyDeviceToHost));
+                }
+            }
+        }
+        batch_radix_swa_snapshot = std::move(next);
+        std::fprintf(stderr,
+                     "[glimmer] batch-radix SWA checkpoint saved slot=%d prefix_tokens=%d "
+                     "ring_cap=%d retained_bytes=%zu\n",
+                     slot, checkpoint_tokens, batch_swa_cap, next.bytes);
+        return true;
+    }
+
+    bool restore_batch_radix_swa_snapshot(int slot,
+                                            const std::vector<int32_t>& expected_prefix,
+                                            int checkpoint_tokens) {
+        std::lock_guard<std::mutex> snapshot_lock(batch_radix_swa_snapshot_mutex);
+        if (slot < 0 || slot >= parallel_slots || !batch_radix_swa_snapshot.valid() ||
+            batch_radix_swa_snapshot.ring_cap != batch_swa_cap ||
+            batch_radix_swa_snapshot.swa_mode_id != static_cast<int>(swa_kv_mode) ||
+            checkpoint_tokens <= 0 ||
+            batch_radix_swa_snapshot.prefix_tokens.size() != static_cast<size_t>(checkpoint_tokens) ||
+            static_cast<size_t>(checkpoint_tokens) > expected_prefix.size() ||
+            !std::equal(batch_radix_swa_snapshot.prefix_tokens.begin(),
+                        batch_radix_swa_snapshot.prefix_tokens.end(), expected_prefix.begin())) return false;
+        const auto& cfg = model.cfg;
+        const size_t row_bytes = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t layer_bytes = static_cast<size_t>(batch_swa_cap) * row_bytes;
+        if (batch_radix_swa_snapshot.k.size() != static_cast<size_t>(cfg.n_layers) ||
+            batch_radix_swa_snapshot.v.size() != static_cast<size_t>(cfg.n_layers)) return false;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+            if (batch_radix_swa_snapshot.k[static_cast<size_t>(l)].size() != layer_bytes ||
+                batch_radix_swa_snapshot.v[static_cast<size_t>(l)].size() != layer_bytes) return false;
+        }
+
+        // Validate every destination before issuing the first H2D copy. A
+        // partial restore must never leave a mixed old/new ring behind.
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            const auto& w = ws[dev];
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (model.layers[static_cast<size_t>(l)].device != dev ||
+                    cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                if (!w.batch_swa_k[static_cast<size_t>(l)] ||
+                    !w.batch_swa_v[static_cast<size_t>(l)]) return false;
+            }
+        }
+        // Complete prior ring users before overwrite. Synchronous H2D copies
+        // ensure the host snapshot is not referenced after this function returns.
+        sync_all_gpu_streams();
+        const size_t slot_stride_bytes = layer_bytes;
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            auto& w = ws[dev];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (model.layers[static_cast<size_t>(l)].device != dev ||
+                    cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                auto* dst_k = static_cast<uint8_t*>(w.batch_swa_k[static_cast<size_t>(l)]);
+                auto* dst_v = static_cast<uint8_t*>(w.batch_swa_v[static_cast<size_t>(l)]);
+                const size_t dst_off = static_cast<size_t>(slot) * slot_stride_bytes;
+                const auto& src_k = batch_radix_swa_snapshot.k[static_cast<size_t>(l)];
+                const auto& src_v = batch_radix_swa_snapshot.v[static_cast<size_t>(l)];
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst_k + dst_off, src_k.data(),
+                                              layer_bytes, cudaMemcpyHostToDevice));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst_v + dst_off, src_v.data(),
+                                              layer_bytes, cudaMemcpyHostToDevice));
+            }
+        }
+        return true;
+    }
+
     void copy_slot_swa_prefix(int from_slot, int to_slot, int n_tokens) {
         if (from_slot == to_slot || n_tokens <= 0) return;
         const auto& cfg = model.cfg;
@@ -8217,6 +8485,9 @@ struct GlimmerEngine::Impl {
     void batch_cancel_impl(int slot) {
         if (slot < 0 || slot >= parallel_slots) return;
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
+        auto snapshot_clear_guard = make_glimmer_scope_exit([this, slot]() noexcept {
+            clear_batch_radix_swa_snapshot_for_slot(slot);
+        });
         st.active = false;
         st.pen_hist.clear();
         if (paged_batch_active) {
@@ -8224,6 +8495,7 @@ struct GlimmerEngine::Impl {
             // Defer physical page release until post-sync fence so in-flight GPU ops never race.
             kv_pool.release_from(slot, 0, batch_fence);
             sync_all_gpu_streams();
+            clear_batch_radix_swa_snapshot_for_slot(slot, true);
             kv_pool.complete_release(batch_fence);
             st.all_tokens.clear();
             st.swa_oldest = 0;
@@ -8234,7 +8506,9 @@ struct GlimmerEngine::Impl {
             st.all_tokens.clear();
             st.pos = 0;
             st.generated = 0;
+            clear_batch_radix_swa_snapshot_for_slot(slot);
         }
+        snapshot_clear_guard.dismiss();
     }
 
     bool batch_admit_impl(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
@@ -8270,6 +8544,11 @@ struct GlimmerEngine::Impl {
                       " tokens); raise --max-admit-prompt-tokens or split the prompt";
             return false;
         }
+        // BGEN is text-token-only. Muse vision markers (nc_image_id) are
+        // synthetic IDs above vocab_size; the server drains batch slots and
+        // routes image-bearing Muse prompts through exclusive solo GEN. Keep
+        // this check as an engine-side guard too: never hash image-bearing
+        // prompts with the text-only Radix digest (image_digest == 0).
         for (int32_t id : prompt_ids) {
             if (id < 0 || id >= cfg.vocab_size) {
                 out_err = "prompt token id out of vocab range";
@@ -8342,6 +8621,10 @@ struct GlimmerEngine::Impl {
         // failed prepare for another slot must not reclaim pages already
         // written for this slot (solo_slot0_reclaim_allowed / #11186).
         const AdmitInProgressGuard admit_guard(this, slot);
+        auto admission_cleanup_guard = make_glimmer_scope_exit([this, slot]() noexcept {
+            cleanup_failed_batch_admission(slot);
+        });
+        const bool batch_radix_read_active = flags.batch_radix_read && model.num_gpus == 4;
         if (kv_pool.pending_release_pages > 0) {
             sync_all_gpu_streams();
             kv_pool.complete_release(batch_fence);
@@ -8383,6 +8666,77 @@ struct GlimmerEngine::Impl {
                 reused = 0;
             }
         }
+        // Radix reuse is allowed only with an exact SWA-ring checkpoint at the
+        // same page boundary. Restoring a ring snapshot at checkpoint_tokens
+        // preserves the causal history for the first replayed query; reusing only
+        // global KV and rebuilding the tail SWA ring from stale slot memory is unsafe.
+        bool radix_checkpoint_restored = false;
+        int radix_checkpoint_tokens = 0;
+        if (reused == 0 && batch_radix_read_active) {
+            ++kv_pool.radix_lookup_requests;
+            const uint64_t exact_mismatches_before = kv_pool.radix_exact_mismatches;
+            const bool checkpoint_available =
+                batch_radix_snapshot_matches(prompt_ids, radix_checkpoint_tokens);
+            int64_t matched_pages = 0;
+            int64_t bound_pages = 0;
+            bool snapshot_restore_failed = false;
+            if (checkpoint_available) {
+                const int64_t required_pages = radix_checkpoint_tokens / kKvPageTokens;
+                matched_pages = kv_pool.match_and_bind_radix_prefix(
+                    slot, prompt_ids.data(), n_prompt, nullptr, batch_fence, required_pages);
+                if (matched_pages == required_pages && required_pages > 0) {
+                    if (restore_batch_radix_swa_snapshot(slot, prompt_ids, radix_checkpoint_tokens)) {
+                        upload_slot_page_table_range(slot, 0, required_pages - 1);
+                        reused = radix_checkpoint_tokens;
+                        out_reused_tokens = reused;
+                        radix_checkpoint_restored = true;
+                        ++kv_pool.radix_lookup_hit_requests;
+                        kv_pool.radix_bound_pages += static_cast<uint64_t>(required_pages);
+                        bound_pages = required_pages;
+                    } else {
+                        snapshot_restore_failed = true;
+                        kv_pool.release_from(slot, 0, batch_fence);
+                    }
+                } else {
+                    // A partial page-chain hit is never usable: the restored SWA
+                    // checkpoint and every global page before it must agree.
+                    kv_pool.release_from(slot, 0, batch_fence);
+                }
+            } else {
+                ++kv_pool.radix_checkpoint_miss_requests;
+            }
+            const double request_hit_rate_pct = kv_pool.radix_lookup_requests > 0
+                ? (100.0 * static_cast<double>(kv_pool.radix_lookup_hit_requests) /
+                   static_cast<double>(kv_pool.radix_lookup_requests)) : 0.0;
+            const double reuse_pct = n_prompt > 0
+                ? (100.0 * static_cast<double>(reused) / static_cast<double>(n_prompt)) : 0.0;
+            const char* match_reason = radix_checkpoint_restored
+                ? "prefix_reused"
+                : (!checkpoint_available ? "no_compatible_swa_checkpoint"
+                   : (snapshot_restore_failed ? "swa_snapshot_restore_failed"
+                      : (kv_pool.radix_exact_mismatches > exact_mismatches_before
+                             ? "exact_token_mismatch"
+                             : (matched_pages > 0 ? "checkpoint_incomplete" : "cache_miss"))));
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix lookup slot=%d prompt_tokens=%d checkpoint_tokens=%d "
+                         "matched_pages=%lld bound_pages=%lld reused_tokens=%d reuse_pct=%.2f "
+                         "replay_tokens=%d lookup_requests=%llu hit_requests=%llu request_hit_rate_pct=%.2f "
+                         "matched_pages_total=%llu bound_pages_total=%llu chain_miss_requests=%llu "
+                         "checkpoint_miss_requests=%llu exact_mismatches=%llu reason=%s image_digest=text-only\n",
+                         slot, n_prompt, radix_checkpoint_tokens,
+                         static_cast<long long>(matched_pages), static_cast<long long>(bound_pages),
+                         reused, reuse_pct, n_prompt - reused,
+                         static_cast<unsigned long long>(kv_pool.radix_lookup_requests),
+                         static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests),
+                         request_hit_rate_pct,
+                         static_cast<unsigned long long>(kv_pool.radix_matched_pages),
+                         static_cast<unsigned long long>(kv_pool.radix_bound_pages),
+                         static_cast<unsigned long long>(kv_pool.radix_chain_miss_requests),
+                         static_cast<unsigned long long>(kv_pool.radix_checkpoint_miss_requests),
+                         static_cast<unsigned long long>(kv_pool.radix_exact_mismatches),
+                         match_reason);
+        }
+
         if (reused == 0) {
             kv_pool.release_from(slot, 0, batch_fence);
             sync_all_gpu_streams();
@@ -8394,20 +8748,36 @@ struct GlimmerEngine::Impl {
         // Split [reused .. n_prompt-2] (prefill chunks) and [n_prompt-1] (T=1) so Slot 0 and
         // prefix-reusing Slots 1..N evaluate the final prompt token through the exact same T=1 path.
         const int prefix_end = (reused < n_prompt - 1) ? (n_prompt - 1) : reused;
+        const int radix_new_checkpoint_tokens = batch_radix_read_active
+            ? static_cast<int>(radix_swa_checkpoint_tokens(n_prompt)) : 0;
+        bool radix_checkpoint_saved = radix_checkpoint_restored &&
+                                     radix_new_checkpoint_tokens == radix_checkpoint_tokens;
+        if (radix_new_checkpoint_tokens > 0 &&
+            radix_new_checkpoint_tokens <= reused && !radix_checkpoint_saved) {
+            // A pre-existing slot-prefix share may have advanced beyond the
+            // chosen checkpoint. Its ring still contains this exact prefix.
+            radix_checkpoint_saved = capture_batch_radix_swa_snapshot(
+                slot, prompt_ids, radix_new_checkpoint_tokens);
+        }
+
         int prefill_chunks_run = 0;
-        for (int off = reused; off < prefix_end; off += batch_prefill_chunk) {
-            const int chunk = std::min(batch_prefill_chunk, prefix_end - off);
-            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
-                kv_pool.release_from(slot, 0, batch_fence);
-                // The paged forward traverses every owning GPU; retire pages only
-                // after every device stream has stopped referencing the old page IDs.
-                sync_all_gpu_streams();
-                kv_pool.complete_release(batch_fence);
-                st.all_tokens.clear();
-                st.pos = 0;
-                st.swa_oldest = 0;
-                st.active = false;
+        for (int off = reused; off < prefix_end;) {
+            int chunk = std::min(batch_prefill_chunk, prefix_end - off);
+            // Capture on an exact 64-token boundary even when the regular batch
+            // chunk does not end there; this is the state that Radix will resume.
+            if (!radix_checkpoint_saved && radix_new_checkpoint_tokens > off &&
+                radix_new_checkpoint_tokens < off + chunk) {
+                chunk = radix_new_checkpoint_tokens - off;
+            }
+            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off,
+                                           LogitMode::None, false, out_err)) {
                 return false;
+            }
+            const int next_off = off + chunk;
+            if (!radix_checkpoint_saved && radix_new_checkpoint_tokens > 0 &&
+                next_off == radix_new_checkpoint_tokens) {
+                radix_checkpoint_saved = capture_batch_radix_swa_snapshot(
+                    slot, prompt_ids, radix_new_checkpoint_tokens);
             }
             // Slot fairness (opt-in, glimmer_admission.hpp): yield between prefill
             // chunks so the serving thread can run decode steps for the OTHER active
@@ -8419,19 +8789,12 @@ struct GlimmerEngine::Impl {
             if (admit_yield_hook_ && admit_policy_.should_yield(static_cast<size_t>(prefill_chunks_run))) {
                 admit_yield_hook_(slot);
             }
+            off = next_off;
         }
         {
             const LogitMode lm = greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw;
-            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + (n_prompt - 1), 1, n_prompt - 1, lm, false, out_err)) {
-                kv_pool.release_from(slot, 0, batch_fence);
-                // The paged forward traverses every owning GPU; retire pages only
-                // after every device stream has stopped referencing the old page IDs.
-                sync_all_gpu_streams();
-                kv_pool.complete_release(batch_fence);
-                st.all_tokens.clear();
-                st.pos = 0;
-                st.swa_oldest = 0;
-                st.active = false;
+            if (!forward_paged_tokens_slot(slot, prompt_ids.data() + (n_prompt - 1), 1,
+                                           n_prompt - 1, lm, false, out_err)) {
                 return false;
             }
         }
@@ -8451,9 +8814,25 @@ struct GlimmerEngine::Impl {
         }
         if (pen_on) st.pen_hist.push_back(tok);
 
-        // Publish immutable full prompt pages into Radix prefix cache.
+        // Publish immutable full prompt pages into Radix prefix cache. Exact
+        // token snapshots are retained only when the opt-in read path is enabled,
+        // keeping the historical publish-only host-memory cost by default.
         if (n_prompt >= 64) {
-            kv_pool.publish_radix_prefix(slot, prompt_ids.data(), n_prompt);
+            const int64_t published_pages = kv_pool.publish_radix_prefix(
+                slot, prompt_ids.data(), n_prompt, nullptr, batch_radix_read_active);
+            if (batch_radix_read_active) {
+                std::fprintf(stderr,
+                             "[glimmer] batch-radix publish slot=%d pages=%lld total_published_pages=%llu "
+                             "read_ready_pages=%llu lookup_requests=%llu hit_requests=%llu "
+                             "bound_pages=%llu checkpoint_misses=%llu\n",
+                             slot, static_cast<long long>(published_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_published_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_read_ready_published_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_lookup_requests),
+                             static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests),
+                             static_cast<unsigned long long>(kv_pool.radix_bound_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_checkpoint_miss_requests));
+            }
         }
 
         st.all_tokens = prompt_ids;
@@ -8475,9 +8854,11 @@ struct GlimmerEngine::Impl {
             st.active = false;
             kv_pool.release_from(slot, 0, batch_fence);
             sync_all_gpu_streams();
+            clear_batch_radix_swa_snapshot_for_slot(slot, true);
             kv_pool.complete_release(batch_fence);
             st.all_tokens.clear();
         }
+        admission_cleanup_guard.dismiss();
         return true;
     }
 
@@ -8526,6 +8907,7 @@ struct GlimmerEngine::Impl {
                 step.finished = true;
                 step.finish_reason = hit_eos ? "stop" : "length";
                 st.active = false;
+                clear_batch_radix_swa_snapshot_for_slot(s);
             }
             out_steps.push_back(std::move(step));
             return true;
@@ -8554,7 +8936,7 @@ struct GlimmerEngine::Impl {
             std::string perr;
             if (!prepare_slot_pages(slot, st.pos, 1, perr)) {
                 std::fprintf(stderr,
-                             "[glimmer] batch decode slot %d page admission failed: %s; cancelling slot\\n",
+                             "[glimmer] batch decode slot %d page admission failed: %s; cancelling slot\n",
                              slot, perr.empty() ? "unknown page allocation failure" : perr.c_str());
                 BatchSlotStep step;
                 step.slot = slot;
@@ -8623,12 +9005,12 @@ struct GlimmerEngine::Impl {
                     throw std::logic_error("stage pipeline host bank completion state mismatch");
                 }
                 std::fprintf(stderr,
-                             "[glimmer] stage-pipeline host-bank-reuse-wait bank=%d\\n",
+                             "[glimmer] stage-pipeline host-bank-reuse-wait bank=%d\n",
                              lease.wait_bank);
             }
             if (lease.overlap_bank >= 0) {
                 std::fprintf(stderr,
-                             "[glimmer] stage-pipeline host-bank-overlap bank=%d previous=%d\\n",
+                             "[glimmer] stage-pipeline host-bank-overlap bank=%d previous=%d\n",
                              lease.bank, lease.overlap_bank);
             }
             stage_input_bank = &bank;
@@ -8716,7 +9098,7 @@ struct GlimmerEngine::Impl {
                 for (int mb = 0; mb < stage_plan.microbatch_count; ++mb) {
                     const int row0 = mb * stage_plan.microbatch_rows;
                     std::fprintf(stderr,
-                                 "[glimmer] stage-pipeline microbatch-enqueue mb=%d/%d bank=%d\\n",
+                                 "[glimmer] stage-pipeline microbatch-enqueue mb=%d/%d bank=%d\n",
                                  mb, stage_plan.microbatch_count, stage_input_bank_index);
                     GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                     GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(
@@ -8752,7 +9134,7 @@ struct GlimmerEngine::Impl {
                         }
                         if (pending_handoffs > 0) {
                             std::fprintf(stderr,
-                                         "[glimmer] stage-pipeline overlap previous_mb=%d next_mb=%d pending_handoffs=%d/3\\n",
+                                         "[glimmer] stage-pipeline overlap previous_mb=%d next_mb=%d pending_handoffs=%d/3\n",
                                          mb, mb + 1, pending_handoffs);
                         }
                     }
@@ -8890,6 +9272,7 @@ struct GlimmerEngine::Impl {
                 step.finish_reason = hit_eos ? "stop" : "length";
                 st.active = false;
                 kv_pool.release_from(s, 0, batch_fence);
+                clear_batch_radix_swa_snapshot_for_slot(s);
                 st.all_tokens.clear();
                 st.pen_hist.clear();
             }
@@ -8967,6 +9350,7 @@ struct GlimmerEngine::Impl {
         }
         return true;
     }
+
 };
 
 // ============================================================================
