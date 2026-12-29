@@ -858,12 +858,7 @@ void test_batch_admission_exception_cleanup_guard() {
     bool original_exception_caught = false;
     try {
         auto cleanup = strata::glimmer::make_glimmer_scope_exit([&]() noexcept {
-            pool.release_from(0, 0);
-            pool.evict_idle_cached(pool.total_pages);
-            st.active = false;
-            st.pos = 0;
-            st.all_tokens.clear();
-            st.pen_hist.clear();
+            strata::glimmer::cleanup_failed_batch_slot_refs(pool, 0, st, 0);
         });
         throw std::runtime_error("injected snapshot transfer failure");
     } catch (const std::runtime_error&) {
