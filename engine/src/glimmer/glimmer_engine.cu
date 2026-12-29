@@ -7763,8 +7763,8 @@ struct GlimmerEngine::Impl {
         batch_radix_swa_snapshot = std::move(next);
         std::fprintf(stderr,
                      "[glimmer] batch-radix SWA checkpoint saved slot=%d prefix_tokens=%d "
-                     "ring_cap=%d bytes=%zu\n",
-                     slot, checkpoint_tokens, batch_swa_cap, total_bytes);
+                     "ring_cap=%d retained_bytes=%zu\n",
+                     slot, checkpoint_tokens, batch_swa_cap, next.bytes);
         return true;
     }
 
