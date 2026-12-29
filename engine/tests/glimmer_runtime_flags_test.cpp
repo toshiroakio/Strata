@@ -851,6 +851,8 @@ void test_batch_admission_exception_cleanup_guard() {
     struct TestSlotState {
         bool active = true;
         int pos = 64;
+        int generated = 1;
+        int64_t swa_oldest = 0;
         std::vector<int32_t> all_tokens = std::vector<int32_t>(64, 7);
         std::vector<int32_t> pen_hist = std::vector<int32_t>(4, 7);
     } st;
