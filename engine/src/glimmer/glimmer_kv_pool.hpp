@@ -33,20 +33,13 @@ inline constexpr int64_t kKvGlobalLayers = 13;
 inline constexpr int64_t kKvSsdSlabTokens = 4096;
 inline constexpr size_t  kKvDirectAlignBytes = 16384; // 16 KiB O_DIRECT alignment
 
-// A Radix hit may reuse global KV only before the SWA replay window. Round the
-// boundary down to a whole page so the next prefill starts on a clean page.
-inline int64_t radix_swa_safe_reuse_tokens(int64_t matched_pages, int64_t prompt_tokens,
-                                           int64_t swa_ring_tokens,
+// Pick the last full-page checkpoint strictly before the prompt's final token.
+// At this position the complete SWA ring can be snapshotted and later restored,
+// so replay after the checkpoint has the exact causal history it needs.
+inline int64_t radix_swa_checkpoint_tokens(int64_t prompt_tokens,
                                            int64_t page_tokens = kKvPageTokens) noexcept {
-    if (matched_pages <= 0 || prompt_tokens <= 0 || swa_ring_tokens < 0 || page_tokens <= 0) return 0;
-    const int64_t replay_start = (prompt_tokens > swa_ring_tokens)
-                                     ? (prompt_tokens - swa_ring_tokens) : 0;
-    const int64_t safe_boundary = (replay_start / page_tokens) * page_tokens;
-    const int64_t max_pages = std::numeric_limits<int64_t>::max() / page_tokens;
-    const int64_t matched_tokens = (matched_pages > max_pages)
-                                       ? std::numeric_limits<int64_t>::max()
-                                       : matched_pages * page_tokens;
-    return std::min(safe_boundary, matched_tokens);
+    if (prompt_tokens <= 1 || page_tokens <= 0) return 0;
+    return ((prompt_tokens - 1) / page_tokens) * page_tokens;
 }
 
 struct KvCowCopy {
@@ -145,12 +138,14 @@ struct SharedKvPageCore {
     uint64_t cow_page_copies = 0;
     uint64_t prefix_share_calls = 0;
     uint64_t prefix_shared_pages = 0;
-    uint64_t radix_hits = 0;                 // matched pages
-    uint64_t radix_misses = 0;               // missing or rejected pages
-    uint64_t radix_lookup_requests = 0;      // batch prefix lookup requests
-    uint64_t radix_lookup_hit_requests = 0;  // requests with >=1 exact page hit
-    uint64_t radix_exact_mismatches = 0;     // hash matched, exact token page did not
-    uint64_t radix_published_pages = 0;
+    uint64_t radix_matched_pages = 0;          // exact page matches found by lookup
+    uint64_t radix_chain_miss_requests = 0;    // lookup stopped at the first missing page
+    uint64_t radix_lookup_requests = 0;        // batch prefix lookup requests
+    uint64_t radix_lookup_hit_requests = 0;    // requests whose SWA checkpoint was restored
+    uint64_t radix_bound_pages = 0;            // pages actually retained for reuse
+    uint64_t radix_exact_mismatches = 0;       // hash matched, exact token page did not
+    uint64_t radix_published_pages = 0;        // all published pages, including publish-only
+    uint64_t radix_read_ready_pages = 0;       // pages with exact token snapshots for reads
     uint64_t evict_ops = 0;
     uint64_t evicted_pages = 0;
 
@@ -183,12 +178,14 @@ struct SharedKvPageCore {
         cow_page_copies = 0;
         prefix_share_calls = 0;
         prefix_shared_pages = 0;
-        radix_hits = 0;
-        radix_misses = 0;
+        radix_matched_pages = 0;
+        radix_chain_miss_requests = 0;
         radix_lookup_requests = 0;
         radix_lookup_hit_requests = 0;
+        radix_bound_pages = 0;
         radix_exact_mismatches = 0;
         radix_published_pages = 0;
+        radix_read_ready_pages = 0;
         evict_ops = 0;
         evicted_pages = 0;
     }
@@ -403,7 +400,7 @@ struct SharedKvPageCore {
     // `image_digests` (optional, size >= n_full_pages) isolates multimodal prefixes by image digest.
     int64_t publish_radix_prefix(int slot, const int32_t* tokens, int64_t n_tokens,
                                  const uint64_t* page_image_digests = nullptr,
-                                 bool retain_exact_tokens = true) {
+                                 bool retain_exact_tokens = false) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
         const int64_t n_full = n_tokens / page_size;
         const int32_t* pt = slot_pt(slot);
@@ -453,6 +450,7 @@ struct SharedKvPageCore {
             parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
         }
         radix_published_pages += static_cast<uint64_t>(inserted);
+        if (retain_exact_tokens) radix_read_ready_pages += static_cast<uint64_t>(inserted);
         return inserted;
     }
 
@@ -460,10 +458,13 @@ struct SharedKvPageCore {
     // Returns number of matched full pages (caller advances pos0 by matched_pages * page_size).
     int64_t match_and_bind_radix_prefix(int slot, const int32_t* tokens, int64_t n_tokens,
                                         const uint64_t* page_image_digests = nullptr,
-                                        uint64_t defer_fence = 0) {
+                                        uint64_t defer_fence = 0,
+                                        int64_t max_match_pages = -1) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
         ++radix_lookup_requests;
-        const int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
+        int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
+        if (max_match_pages >= 0) n_full = std::min(n_full, max_match_pages);
+        if (n_full <= 0) return 0;
         std::vector<int32_t> matched;
         matched.reserve(static_cast<size_t>(n_full));
         uint64_t parent_h = 0;
@@ -473,7 +474,7 @@ struct SharedKvPageCore {
             const KvPageHashKey key{parent_h, tok_h, img_d};
             const auto page_it = radix_map.find(key);
             if (page_it == radix_map.end()) {
-                ++radix_misses;
+                ++radix_chain_miss_requests;
                 break;
             }
             const auto token_it = radix_tokens.find(key);
@@ -484,21 +485,20 @@ struct SharedKvPageCore {
                 // Fail closed on missing/colliding token snapshots. Never bind a
                 // page on hash equality alone.
                 ++radix_exact_mismatches;
-                ++radix_misses;
+                ++radix_chain_miss_requests;
                 break;
             }
             const int32_t phys = page_it->second;
             if (phys < 0 || static_cast<size_t>(phys) >= refcount.size() ||
                 refcount[static_cast<size_t>(phys)] == 0u) {
-                ++radix_misses;
+                ++radix_chain_miss_requests;
                 break;
             }
             matched.push_back(phys);
-            ++radix_hits;
+            ++radix_matched_pages;
             parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
         }
         if (matched.empty()) return 0;
-        ++radix_lookup_hit_requests;
         for (int32_t phys : matched) ++refcount[static_cast<size_t>(phys)];
         release_from(slot, 0, defer_fence);
         int32_t* pt = slot_pt(slot);
