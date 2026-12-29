@@ -726,6 +726,12 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     CHECK(strata::glimmer::radix_swa_checkpoint_tokens(64) == 0);
     CHECK(strata::glimmer::radix_swa_checkpoint_tokens(1) == 0);
     CHECK(strata::glimmer::radix_swa_checkpoint_tokens(8192, 0) == 0);
+    // A cached checkpoint must leave the current prompt's final-token path intact.
+    CHECK(strata::glimmer::radix_swa_checkpoint_compatible(64, 65));
+    CHECK(!strata::glimmer::radix_swa_checkpoint_compatible(64, 64));
+    CHECK(!strata::glimmer::radix_swa_checkpoint_compatible(128, 128));
+    CHECK(strata::glimmer::radix_swa_checkpoint_compatible(64, 128));
+    CHECK(strata::glimmer::radix_swa_checkpoint_compatible(128, 129));
 
     // Pool-level regression: image digests isolate keys and exact token snapshots
     // prevent a hash-only collision from binding an unrelated physical KV page.
