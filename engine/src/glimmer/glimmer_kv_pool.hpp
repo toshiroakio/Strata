@@ -91,6 +91,8 @@ struct BatchRadixSwaSnapshot {
                         ? std::numeric_limits<size_t>::max()
                         : total + n;
         };
+        add(k.capacity() * sizeof(std::vector<uint8_t>));
+        add(v.capacity() * sizeof(std::vector<uint8_t>));
         for (const auto& layer : k) add(layer.capacity());
         for (const auto& layer : v) add(layer.capacity());
         return total;
