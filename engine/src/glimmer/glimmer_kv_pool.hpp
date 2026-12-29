@@ -42,6 +42,13 @@ inline int64_t radix_swa_checkpoint_tokens(int64_t prompt_tokens,
     return ((prompt_tokens - 1) / page_tokens) * page_tokens;
 }
 
+inline bool radix_swa_checkpoint_compatible(int64_t saved_checkpoint_tokens,
+                                           int64_t prompt_tokens,
+                                           int64_t page_tokens = kKvPageTokens) noexcept {
+    return saved_checkpoint_tokens > 0 &&
+           saved_checkpoint_tokens <= radix_swa_checkpoint_tokens(prompt_tokens, page_tokens);
+}
+
 struct KvCowCopy {
     int32_t src = -1;
     int32_t dst = -1;
