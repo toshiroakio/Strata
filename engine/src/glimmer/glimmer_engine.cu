@@ -8342,6 +8342,7 @@ struct GlimmerEngine::Impl {
         // failed prepare for another slot must not reclaim pages already
         // written for this slot (solo_slot0_reclaim_allowed / #11186).
         const AdmitInProgressGuard admit_guard(this, slot);
+        const bool batch_radix_read_active = flags.batch_radix_read && model.num_gpus == 4;
         if (kv_pool.pending_release_pages > 0) {
             sync_all_gpu_streams();
             kv_pool.complete_release(batch_fence);
@@ -8386,7 +8387,7 @@ struct GlimmerEngine::Impl {
         // Optional Radix fallback for prompts whose SWA window is longer than
         // the active-slot sharing limit. The cache stores global KV only; replay
         // the complete tail window so this slot's FP16 SWA ring is rebuilt locally.
-        if (reused == 0 && flags.batch_radix_read &&
+        if (reused == 0 && batch_radix_read_active &&
             n_prompt >= batch_swa_cap + static_cast<int>(kKvPageTokens)) {
             // BGEN currently carries text token IDs only. If multimodal batch
             // admission is added, its per-page image digests must be passed here.
@@ -8510,8 +8511,8 @@ struct GlimmerEngine::Impl {
         // keeping the historical publish-only host-memory cost by default.
         if (n_prompt >= 64) {
             const int64_t published_pages = kv_pool.publish_radix_prefix(
-                slot, prompt_ids.data(), n_prompt, nullptr, flags.batch_radix_read);
-            if (flags.batch_radix_read) {
+                slot, prompt_ids.data(), n_prompt, nullptr, batch_radix_read_active);
+            if (batch_radix_read_active) {
                 std::fprintf(stderr,
                              "[glimmer] batch-radix publish slot=%d pages=%lld total_published=%llu "
                              "lookups=%llu hit_requests=%llu\n",
