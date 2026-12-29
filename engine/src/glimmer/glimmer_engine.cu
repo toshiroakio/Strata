@@ -8464,6 +8464,9 @@ struct GlimmerEngine::Impl {
     void batch_cancel_impl(int slot) {
         if (slot < 0 || slot >= parallel_slots) return;
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
+        auto snapshot_clear_guard = make_glimmer_scope_exit([this, slot]() noexcept {
+            clear_batch_radix_swa_snapshot_for_slot(slot);
+        });
         st.active = false;
         st.pen_hist.clear();
         if (paged_batch_active) {
@@ -8482,7 +8485,9 @@ struct GlimmerEngine::Impl {
             st.all_tokens.clear();
             st.pos = 0;
             st.generated = 0;
+            clear_batch_radix_swa_snapshot_for_slot(slot);
         }
+        snapshot_clear_guard.dismiss();
     }
 
     bool batch_admit_impl(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
