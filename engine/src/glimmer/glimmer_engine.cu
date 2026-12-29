@@ -7752,11 +7752,16 @@ struct GlimmerEngine::Impl {
                 }
                 const size_t src_off = static_cast<size_t>(slot) * slot_stride_bytes;
                 const size_t valid_rows = std::min(cap, static_cast<size_t>(checkpoint_tokens));
-                if (!copy_swa_ring_rows_zero_tail(dst_k.data(), src_k + src_off,
-                                                  cap, valid_rows, row_bytes) ||
-                    !copy_swa_ring_rows_zero_tail(dst_v.data(), src_v + src_off,
-                                                  cap, valid_rows, row_bytes)) {
-                    return false;
+                const size_t valid_bytes = valid_rows * row_bytes;
+                // The sources are CUDA device pointers: zero the host-only tail,
+                // then copy only the valid rows with an explicit D2H transfer.
+                std::fill(dst_k.begin(), dst_k.end(), 0u);
+                std::fill(dst_v.begin(), dst_v.end(), 0u);
+                if (valid_bytes > 0) {
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(dst_k.data(), src_k + src_off,
+                                                  valid_bytes, cudaMemcpyDeviceToHost));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(dst_v.data(), src_v + src_off,
+                                                  valid_bytes, cudaMemcpyDeviceToHost));
                 }
             }
         }
