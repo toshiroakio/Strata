@@ -8726,7 +8726,7 @@ struct GlimmerEngine::Impl {
                              "bound_pages=%llu checkpoint_misses=%llu\n",
                              slot, static_cast<long long>(published_pages),
                              static_cast<unsigned long long>(kv_pool.radix_published_pages),
-                             static_cast<unsigned long long>(kv_pool.radix_read_ready_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_read_ready_published_pages),
                              static_cast<unsigned long long>(kv_pool.radix_lookup_requests),
                              static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests),
                              static_cast<unsigned long long>(kv_pool.radix_bound_pages),
