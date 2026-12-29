@@ -3339,6 +3339,7 @@ struct GlimmerEngine::Impl {
             if (ws[d].copy_out_stream) cudaStreamSynchronize(ws[d].copy_out_stream);
             if (ws[d].copy_in_stream) cudaStreamSynchronize(ws[d].copy_in_stream);
         }
+        clear_batch_radix_swa_snapshot();
         cudaSetDevice(0);
         cond_loop.reset();
         if (graph_verify16_raw) { cudaGraphDestroy(graph_verify16_raw); graph_verify16_raw = nullptr; }
@@ -9350,9 +9351,6 @@ struct GlimmerEngine::Impl {
         return true;
     }
 
-    ~Impl() noexcept {
-        clear_batch_radix_swa_snapshot();
-    }
 };
 
 // ============================================================================
