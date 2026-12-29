@@ -72,7 +72,7 @@ jobs:
       - name: Tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache python3
           cmake --version | head -1
       - uses: actions/checkout@v4
         with:
@@ -90,6 +90,8 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata
         run: cmake --build build --target strata -j "$(nproc)"
+      - name: Check Glimmer unit binary for MMQ symbols
+        run: python3 tools/check_no_mmq.py build/glimmer_unit_tests
       - name: Cache statistics
         run: ccache -s | head -8
 
