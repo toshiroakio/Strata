@@ -1533,6 +1533,22 @@ struct GlimmerEngine::Impl {
     TieredKvTracker tiered_kv;
     uint64_t batch_fence = 1;
     std::vector<BatchSlotRuntime> batch_slots_state;
+    struct BatchRadixSwaSnapshot {
+        std::vector<int32_t> prefix_tokens; // exact prefix ending at the saved SWA checkpoint
+        int ring_cap = 0;
+        size_t bytes = 0;
+        std::vector<std::vector<uint8_t>> k;
+        std::vector<std::vector<uint8_t>> v;
+        bool valid() const noexcept { return !prefix_tokens.empty() && ring_cap > 0; }
+        void clear() {
+            prefix_tokens.clear();
+            ring_cap = 0;
+            bytes = 0;
+            k.clear();
+            v.clear();
+        }
+    } batch_radix_swa_snapshot;
+    static constexpr size_t kMaxBatchRadixSwaSnapshotBytes = 256ull * 1024ull * 1024ull;
     PinnedBuf<int32_t> h_slot_ids;
     PinnedBuf<int32_t> h_slot_pos;
     PinnedBuf<int32_t> h_batch_tokens;
@@ -7561,6 +7577,145 @@ struct GlimmerEngine::Impl {
         }
         exec_cow_copies(prep.cow_copies);
         upload_slot_page_table_range(slot, prep.dirty_lo, prep.dirty_hi);
+        return true;
+    }
+
+    bool batch_radix_snapshot_matches(const std::vector<int32_t>& prompt_ids,
+                                      int& out_checkpoint_tokens) const {
+        out_checkpoint_tokens = 0;
+        const auto& snap = batch_radix_swa_snapshot;
+        if (!snap.valid() || snap.ring_cap != batch_swa_cap ||
+            snap.prefix_tokens.size() > prompt_ids.size()) return false;
+        const size_t n = snap.prefix_tokens.size();
+        if (n == 0 || (n % static_cast<size_t>(kKvPageTokens)) != 0 ||
+            !std::equal(snap.prefix_tokens.begin(), snap.prefix_tokens.end(), prompt_ids.begin())) {
+            return false;
+        }
+        out_checkpoint_tokens = static_cast<int>(n);
+        return true;
+    }
+
+    bool capture_batch_radix_swa_snapshot(int slot, const std::vector<int32_t>& prompt_ids,
+                                          int checkpoint_tokens) {
+        if (slot < 0 || slot >= parallel_slots || checkpoint_tokens <= 0 ||
+            checkpoint_tokens > static_cast<int>(prompt_ids.size()) ||
+            (checkpoint_tokens % static_cast<int>(kKvPageTokens)) != 0 ||
+            batch_swa_cap <= 0) return false;
+
+        const auto& cfg = model.cfg;
+        BatchRadixSwaSnapshot next;
+        next.ring_cap = batch_swa_cap;
+        try {
+            next.prefix_tokens.assign(prompt_ids.begin(),
+                                      prompt_ids.begin() + checkpoint_tokens);
+            next.k.resize(static_cast<size_t>(cfg.n_layers));
+            next.v.resize(static_cast<size_t>(cfg.n_layers));
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: host allocation failed "
+                         "slot=%d prefix_tokens=%d\\n",
+                         slot, checkpoint_tokens);
+            return false;
+        }
+
+        const size_t row_bytes = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t cap = static_cast<size_t>(batch_swa_cap);
+        if (row_bytes != 0 && cap > std::numeric_limits<size_t>::max() / row_bytes) return false;
+        const size_t layer_bytes = cap * row_bytes;
+        size_t total_bytes = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+            if (layer_bytes > (std::numeric_limits<size_t>::max() - total_bytes) / 2u) return false;
+            total_bytes += 2u * layer_bytes;
+        }
+        if (total_bytes > kMaxBatchRadixSwaSnapshotBytes) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: bytes=%zu exceeds_cap=%zu "
+                         "slot=%d prefix_tokens=%d\\n",
+                         total_bytes, kMaxBatchRadixSwaSnapshotBytes, slot, checkpoint_tokens);
+            return false;
+        }
+        next.bytes = total_bytes;
+
+        try {
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                next.k[static_cast<size_t>(l)].resize(layer_bytes);
+                next.v[static_cast<size_t>(l)].resize(layer_bytes);
+            }
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: %zu-byte host allocation failed "
+                         "slot=%d prefix_tokens=%d\\n",
+                         total_bytes, slot, checkpoint_tokens);
+            return false;
+        }
+
+        // Snapshot only after all four device streams have completed the forward
+        // through this absolute position. The ring image is tied to prefix_tokens.
+        sync_all_gpu_streams();
+        const size_t slot_stride_bytes = layer_bytes;
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            auto& w = ws[dev];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (model.layers[static_cast<size_t>(l)].device != dev ||
+                    cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                const auto* src_k = static_cast<const uint8_t*>(w.batch_swa_k[static_cast<size_t>(l)]);
+                const auto* src_v = static_cast<const uint8_t*>(w.batch_swa_v[static_cast<size_t>(l)]);
+                auto& dst_k = next.k[static_cast<size_t>(l)];
+                auto& dst_v = next.v[static_cast<size_t>(l)];
+                if (!src_k || !src_v || dst_k.size() != layer_bytes || dst_v.size() != layer_bytes) {
+                    return false;
+                }
+                const size_t src_off = static_cast<size_t>(slot) * slot_stride_bytes;
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst_k.data(), src_k + src_off,
+                                              layer_bytes, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst_v.data(), src_v + src_off,
+                                              layer_bytes, cudaMemcpyDeviceToHost));
+            }
+        }
+        batch_radix_swa_snapshot = std::move(next);
+        std::fprintf(stderr,
+                     "[glimmer] batch-radix SWA checkpoint saved slot=%d prefix_tokens=%d "
+                     "ring_cap=%d bytes=%zu\\n",
+                     slot, checkpoint_tokens, batch_swa_cap, total_bytes);
+        return true;
+    }
+
+    bool restore_batch_radix_swa_snapshot(int slot) {
+        if (slot < 0 || slot >= parallel_slots || !batch_radix_swa_snapshot.valid() ||
+            batch_radix_swa_snapshot.ring_cap != batch_swa_cap) return false;
+        const auto& cfg = model.cfg;
+        const size_t row_bytes = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t layer_bytes = static_cast<size_t>(batch_swa_cap) * row_bytes;
+        if (batch_radix_swa_snapshot.k.size() != static_cast<size_t>(cfg.n_layers) ||
+            batch_radix_swa_snapshot.v.size() != static_cast<size_t>(cfg.n_layers)) return false;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+            if (batch_radix_swa_snapshot.k[static_cast<size_t>(l)].size() != layer_bytes ||
+                batch_radix_swa_snapshot.v[static_cast<size_t>(l)].size() != layer_bytes) return false;
+        }
+
+        const size_t slot_stride_bytes = layer_bytes;
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            auto& w = ws[dev];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (model.layers[static_cast<size_t>(l)].device != dev ||
+                    cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                auto* dst_k = static_cast<uint8_t*>(w.batch_swa_k[static_cast<size_t>(l)]);
+                auto* dst_v = static_cast<uint8_t*>(w.batch_swa_v[static_cast<size_t>(l)]);
+                if (!dst_k || !dst_v) return false;
+                const size_t dst_off = static_cast<size_t>(slot) * slot_stride_bytes;
+                const auto& src_k = batch_radix_swa_snapshot.k[static_cast<size_t>(l)];
+                const auto& src_v = batch_radix_swa_snapshot.v[static_cast<size_t>(l)];
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dst_k + dst_off, src_k.data(),
+                                                   layer_bytes, cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dst_v + dst_off, src_v.data(),
+                                                   layer_bytes, cudaMemcpyHostToDevice, w.stream));
+            }
+        }
         return true;
     }
 
