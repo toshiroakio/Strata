@@ -7709,8 +7709,6 @@ struct GlimmerEngine::Impl {
                          total_bytes, kMaxBatchRadixSwaSnapshotBytes, slot, checkpoint_tokens);
             return false;
         }
-        next.bytes = total_bytes;
-
         try {
             for (int l = 0; l < cfg.n_layers; ++l) {
                 if (cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
@@ -7724,6 +7722,16 @@ struct GlimmerEngine::Impl {
                          total_bytes, slot, checkpoint_tokens);
             return false;
         }
+
+        const size_t retained_bytes = next.retained_capacity_bytes();
+        if (retained_bytes > kMaxBatchRadixSwaSnapshotBytes) {
+            std::fprintf(stderr,
+                         "[glimmer] batch-radix SWA checkpoint skipped: retained_bytes=%zu exceeds_cap=%zu "
+                         "slot=%d prefix_tokens=%d\n",
+                         retained_bytes, kMaxBatchRadixSwaSnapshotBytes, slot, checkpoint_tokens);
+            return false;
+        }
+        next.bytes = retained_bytes;
 
         // Snapshot only after all four device streams have completed the forward
         // through this absolute position. The ring image is tied to prefix_tokens.
