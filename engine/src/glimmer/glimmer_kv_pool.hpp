@@ -402,7 +402,8 @@ struct SharedKvPageCore {
     // Publish full, immutable logical pages of `slot` into the Radix prefix cache.
     // `image_digests` (optional, size >= n_full_pages) isolates multimodal prefixes by image digest.
     int64_t publish_radix_prefix(int slot, const int32_t* tokens, int64_t n_tokens,
-                                 const uint64_t* page_image_digests = nullptr) {
+                                 const uint64_t* page_image_digests = nullptr,
+                                 bool retain_exact_tokens = true) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
         const int64_t n_full = n_tokens / page_size;
         const int32_t* pt = slot_pt(slot);
@@ -415,25 +416,37 @@ struct SharedKvPageCore {
             const uint64_t tok_h = fnv1a_hash_tokens(tokens + p * page_size, page_size);
             const KvPageHashKey key{parent_h, tok_h, img_d};
             if (radix_map.find(key) == radix_map.end() && !phys_cached[static_cast<size_t>(phys)]) {
-                // Publish the exact token page alongside its hash. If either map
-                // allocation fails, roll back the other map before propagating.
-                std::vector<int32_t> exact_page(tokens + p * page_size,
-                                                tokens + (p + 1) * page_size);
-                auto token_it = radix_tokens.emplace(key, std::move(exact_page));
-                if (token_it.second) {
-                    try {
-                        const auto page_it = radix_map.emplace(key, phys);
-                        if (page_it.second) {
-                            phys_key[static_cast<size_t>(phys)] = key;
-                            phys_cached[static_cast<size_t>(phys)] = 1u;
-                            ++refcount[static_cast<size_t>(phys)]; // cache pin reference
-                            ++inserted;
-                        } else {
+                if (retain_exact_tokens) {
+                    // Publish the exact token page alongside its hash. If either
+                    // map allocation fails, roll back the other map before propagating.
+                    std::vector<int32_t> exact_page(tokens + p * page_size,
+                                                    tokens + (p + 1) * page_size);
+                    auto token_it = radix_tokens.emplace(key, std::move(exact_page));
+                    if (token_it.second) {
+                        try {
+                            const auto page_it = radix_map.emplace(key, phys);
+                            if (page_it.second) {
+                                phys_key[static_cast<size_t>(phys)] = key;
+                                phys_cached[static_cast<size_t>(phys)] = 1u;
+                                ++refcount[static_cast<size_t>(phys)]; // cache pin reference
+                                ++inserted;
+                            } else {
+                                radix_tokens.erase(token_it.first);
+                            }
+                        } catch (...) {
                             radix_tokens.erase(token_it.first);
+                            throw;
                         }
-                    } catch (...) {
-                        radix_tokens.erase(token_it.first);
-                        throw;
+                    }
+                } else {
+                    // Preserve historical publish-only behavior and host-memory
+                    // footprint when exact Radix reads are not opted in.
+                    const auto page_it = radix_map.emplace(key, phys);
+                    if (page_it.second) {
+                        phys_key[static_cast<size_t>(phys)] = key;
+                        phys_cached[static_cast<size_t>(phys)] = 1u;
+                        ++refcount[static_cast<size_t>(phys)];
+                        ++inserted;
                     }
                 }
             }
