@@ -762,7 +762,7 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     CHECK(pool.evict_idle_cached(4) == 2);
     CHECK(pool.radix_map.empty());
     CHECK(pool.radix_tokens.empty());
-    CHECK(pool.radix_lookup_requests == 4);
+    CHECK(pool.radix_lookup_requests == 0); // request accounting belongs to the engine admission layer
     // Page matching alone is not a request hit: the engine records a hit only
     // after the matching SWA checkpoint has also been restored successfully.
     CHECK(pool.radix_lookup_hit_requests == 0);
