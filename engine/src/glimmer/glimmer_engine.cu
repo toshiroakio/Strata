@@ -7697,6 +7697,17 @@ struct GlimmerEngine::Impl {
                 batch_radix_swa_snapshot.v[static_cast<size_t>(l)].size() != layer_bytes) return false;
         }
 
+        // Validate every destination before queuing the first H2D copy. A
+        // partial restore must never leave a mixed old/new ring behind.
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            const auto& w = ws[dev];
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (model.layers[static_cast<size_t>(l)].device != dev ||
+                    cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
+                if (!w.batch_swa_k[static_cast<size_t>(l)] ||
+                    !w.batch_swa_v[static_cast<size_t>(l)]) return false;
+            }
+        }
         const size_t slot_stride_bytes = layer_bytes;
         for (int dev = 0; dev < model.num_gpus; ++dev) {
             auto& w = ws[dev];
@@ -7706,7 +7717,6 @@ struct GlimmerEngine::Impl {
                     cfg.sw_pattern[static_cast<size_t>(l)] == 0) continue;
                 auto* dst_k = static_cast<uint8_t*>(w.batch_swa_k[static_cast<size_t>(l)]);
                 auto* dst_v = static_cast<uint8_t*>(w.batch_swa_v[static_cast<size_t>(l)]);
-                if (!dst_k || !dst_v) return false;
                 const size_t dst_off = static_cast<size_t>(slot) * slot_stride_bytes;
                 const auto& src_k = batch_radix_swa_snapshot.k[static_cast<size_t>(l)];
                 const auto& src_v = batch_radix_swa_snapshot.v[static_cast<size_t>(l)];
