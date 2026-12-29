@@ -7587,7 +7587,10 @@ struct GlimmerEngine::Impl {
         if (!snap.valid() || snap.ring_cap != batch_swa_cap ||
             snap.prefix_tokens.size() > prompt_ids.size()) return false;
         const size_t n = snap.prefix_tokens.size();
-        if (n == 0 || (n % static_cast<size_t>(kKvPageTokens)) != 0 ||
+        if ((n % static_cast<size_t>(kKvPageTokens)) != 0 ||
+            !radix_swa_checkpoint_compatible(static_cast<int64_t>(n),
+                                             static_cast<int64_t>(prompt_ids.size()),
+                                             kKvPageTokens) ||
             !std::equal(snap.prefix_tokens.begin(), snap.prefix_tokens.end(), prompt_ids.begin())) {
             return false;
         }
