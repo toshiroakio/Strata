@@ -8435,6 +8435,11 @@ struct GlimmerEngine::Impl {
                       " tokens); raise --max-admit-prompt-tokens or split the prompt";
             return false;
         }
+        // BGEN is text-token-only. Muse vision markers (nc_image_id) are
+        // synthetic IDs above vocab_size; the server drains batch slots and
+        // routes image-bearing Muse prompts through exclusive solo GEN. Keep
+        // this check as an engine-side guard too: never hash image-bearing
+        // prompts with the text-only Radix digest (image_digest == 0).
         for (int32_t id : prompt_ids) {
             if (id < 0 || id >= cfg.vocab_size) {
                 out_err = "prompt token id out of vocab range";
