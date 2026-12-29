@@ -901,7 +901,7 @@ void test_batch_radix_snapshot_release_lifecycle() {
         snapshot.v.resize(2);
         for (auto& layer : snapshot.k) layer.assign(ring_cap * 4u, 0x5a);
         for (auto& layer : snapshot.v) layer.assign(ring_cap * 4u, 0xa5);
-        snapshot.bytes = ring_cap * 4u * 4u * 2u;
+        snapshot.bytes = ring_cap * 4u * 4u;
 
         CHECK(snapshot.valid());
         CHECK(snapshot.owner_slot == owner_slot);
