@@ -694,6 +694,27 @@ struct SharedKvPageCore {
     }
 };
 
+// Fail-closed host cleanup shared by the batch-admission exception guard and its
+// unit test. The caller synchronizes GPU streams first and supplies a deferred
+// fence only when stream completion could not be established.
+template <typename SlotState>
+void cleanup_failed_batch_slot_refs(SharedKvPageCore& pool, int slot,
+                                    SlotState& st, uint64_t defer_fence = 0) noexcept {
+    try {
+        pool.release_from(slot, 0, defer_fence);
+        pool.evict_idle_cached(pool.total_pages, defer_fence);
+    } catch (...) {
+        // Preserve the original admission failure; the engine keeps any deferred
+        // refs quarantined if stream synchronization did not succeed.
+    }
+    st.active = false;
+    st.all_tokens.clear();
+    st.pen_hist.clear();
+    st.swa_oldest = 0;
+    st.pos = 0;
+    st.generated = 0;
+}
+
 // --- 3-Tier Global KV Tracker (Tier 0 VRAM -> Tier 1 RAM -> Tier 2 16 KiB-aligned NVMe SSD slabs) ---
 enum class KvTier : uint8_t {
     Tier0Vram = 0,
