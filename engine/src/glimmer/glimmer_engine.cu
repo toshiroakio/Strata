@@ -8545,26 +8545,39 @@ struct GlimmerEngine::Impl {
         // global KV and rebuilding the tail SWA ring from stale slot memory is unsafe.
         bool radix_checkpoint_restored = false;
         int radix_checkpoint_tokens = 0;
-        if (reused == 0 && batch_radix_read_active &&
-            batch_radix_snapshot_matches(prompt_ids, radix_checkpoint_tokens)) {
-            const int64_t required_pages = radix_checkpoint_tokens / kKvPageTokens;
+        if (reused == 0 && batch_radix_read_active) {
+            ++kv_pool.radix_lookup_requests;
             const uint64_t exact_mismatches_before = kv_pool.radix_exact_mismatches;
-            const int64_t matched_pages = kv_pool.match_and_bind_radix_prefix(
-                slot, prompt_ids.data(), n_prompt, nullptr, batch_fence, required_pages);
-            if (matched_pages == required_pages &&
-                restore_batch_radix_swa_snapshot(slot)) {
-                upload_slot_page_table_range(slot, 0, required_pages - 1);
-                reused = radix_checkpoint_tokens;
-                out_reused_tokens = reused;
-                radix_checkpoint_restored = true;
-                ++kv_pool.radix_lookup_hit_requests;
-                kv_pool.radix_bound_pages += static_cast<uint64_t>(required_pages);
+            const bool checkpoint_available =
+                batch_radix_snapshot_matches(prompt_ids, radix_checkpoint_tokens);
+            int64_t matched_pages = 0;
+            int64_t bound_pages = 0;
+            bool snapshot_restore_failed = false;
+            if (checkpoint_available) {
+                const int64_t required_pages = radix_checkpoint_tokens / kKvPageTokens;
+                matched_pages = kv_pool.match_and_bind_radix_prefix(
+                    slot, prompt_ids.data(), n_prompt, nullptr, batch_fence, required_pages);
+                if (matched_pages == required_pages && required_pages > 0) {
+                    if (restore_batch_radix_swa_snapshot(slot)) {
+                        upload_slot_page_table_range(slot, 0, required_pages - 1);
+                        reused = radix_checkpoint_tokens;
+                        out_reused_tokens = reused;
+                        radix_checkpoint_restored = true;
+                        ++kv_pool.radix_lookup_hit_requests;
+                        kv_pool.radix_bound_pages += static_cast<uint64_t>(required_pages);
+                        bound_pages = required_pages;
+                    } else {
+                        snapshot_restore_failed = true;
+                        kv_pool.release_from(slot, 0, batch_fence);
+                    }
+                } else {
+                    // A partial page-chain hit is never usable: the restored SWA
+                    // checkpoint and every global page before it must agree.
+                    kv_pool.release_from(slot, 0, batch_fence);
+                }
             } else {
-                // A partial page-chain hit or failed snapshot restore is never
-                // usable: release the temporary bindings and run the full prefill.
-                kv_pool.release_from(slot, 0, batch_fence);
+                ++kv_pool.radix_checkpoint_miss_requests;
             }
-            const int64_t bound_pages = radix_checkpoint_restored ? required_pages : 0;
             const double request_hit_rate_pct = kv_pool.radix_lookup_requests > 0
                 ? (100.0 * static_cast<double>(kv_pool.radix_lookup_hit_requests) /
                    static_cast<double>(kv_pool.radix_lookup_requests)) : 0.0;
@@ -8572,15 +8585,17 @@ struct GlimmerEngine::Impl {
                 ? (100.0 * static_cast<double>(reused) / static_cast<double>(n_prompt)) : 0.0;
             const char* match_reason = radix_checkpoint_restored
                 ? "prefix_reused"
-                : (kv_pool.radix_exact_mismatches > exact_mismatches_before
-                       ? "exact_token_mismatch"
-                       : (matched_pages > 0 ? "checkpoint_incomplete" : "cache_miss"));
+                : (!checkpoint_available ? "no_compatible_swa_checkpoint"
+                   : (snapshot_restore_failed ? "swa_snapshot_restore_failed"
+                      : (kv_pool.radix_exact_mismatches > exact_mismatches_before
+                             ? "exact_token_mismatch"
+                             : (matched_pages > 0 ? "checkpoint_incomplete" : "cache_miss"))));
             std::fprintf(stderr,
                          "[glimmer] batch-radix lookup slot=%d prompt_tokens=%d checkpoint_tokens=%d "
                          "matched_pages=%lld bound_pages=%lld reused_tokens=%d reuse_pct=%.2f "
                          "replay_tokens=%d lookup_requests=%llu hit_requests=%llu request_hit_rate_pct=%.2f "
                          "matched_pages_total=%llu bound_pages_total=%llu chain_miss_requests=%llu "
-                         "exact_mismatches=%llu reason=%s image_digest=text-only\\n",
+                         "checkpoint_miss_requests=%llu exact_mismatches=%llu reason=%s image_digest=text-only\\n",
                          slot, n_prompt, radix_checkpoint_tokens,
                          static_cast<long long>(matched_pages), static_cast<long long>(bound_pages),
                          reused, reuse_pct, n_prompt - reused,
@@ -8590,6 +8605,7 @@ struct GlimmerEngine::Impl {
                          static_cast<unsigned long long>(kv_pool.radix_matched_pages),
                          static_cast<unsigned long long>(kv_pool.radix_bound_pages),
                          static_cast<unsigned long long>(kv_pool.radix_chain_miss_requests),
+                         static_cast<unsigned long long>(kv_pool.radix_checkpoint_miss_requests),
                          static_cast<unsigned long long>(kv_pool.radix_exact_mismatches),
                          match_reason);
         }
