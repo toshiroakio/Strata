@@ -129,7 +129,7 @@ jobs:
       - name: Run Glimmer multi-GPU host tests
         run: ./build/glimmer_multigpu_tests
       - name: Run Glimmer runtime flag host tests
-        run: ./build/glimmer_runtime_flags_tests
+        run: MALLOC_CHECK_=3 ./build/glimmer_runtime_flags_tests
       - name: Run Glimmer CUDA unit-test smoke (skips without a GPU)
         run: ctest --test-dir build -R glimmer_unit_tests --output-on-failure
       - name: Cache statistics
