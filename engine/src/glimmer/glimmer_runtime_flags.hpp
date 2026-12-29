@@ -290,6 +290,7 @@ struct GlimmerRuntimeFlags {
     int kvq_tc_split_override = -1;       // GLIMMER_KVQ_TC_SPLIT (-1=auto, 0=off, 1=on)
     bool sm86_int8_prefill = false;       // GLIMMER_SM86_INT8_PREFILL
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
+    bool batch_radix_read = false;         // GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ
     bool volta_paged_splitk = false;       // GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK
     bool stage_pipeline = false;           // GLIMMER_EXPERIMENTAL_STAGE_PIPELINE
     bool stage_graphs = false;              // GLIMMER_EXPERIMENTAL_STAGE_GRAPHS
@@ -431,6 +432,7 @@ struct GlimmerRuntimeFlags {
         f.kvq_tc_split = (f.kvq_tc_split_override == 1);
         f.sm86_int8_prefill = parse_env_bool(lookup("GLIMMER_SM86_INT8_PREFILL"), false);
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
+        f.batch_radix_read = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ"), false);
         f.volta_paged_splitk = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK"), false);
         f.stage_pipeline = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_PIPELINE"), false);
         f.stage_graphs = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_GRAPHS"), false);
