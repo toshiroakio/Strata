@@ -7573,16 +7573,22 @@ struct GlimmerEngine::Impl {
             std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
             if (!batch_radix_swa_snapshot.valid() ||
                 batch_radix_swa_snapshot.owner_slot != slot) return;
-            // restore_batch_radix_swa_snapshot queues H2D copies from this host
-            // buffer. Do not release it until every owning device stream has
-            // completed those copies.
-            if (!streams_already_synchronized) sync_all_gpu_streams();
+            // Host-to-device restore copies are synchronous, so the snapshot
+            // pointer is no longer used when restore returns. Still drain all
+            // streams at slot teardown before discarding the checkpoint.
+            if (!streams_already_synchronized) {
+                try {
+                    sync_all_gpu_streams();
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[glimmer] batch-radix SWA stream sync failed during slot teardown=%d\\n",
+                                 slot);
+                }
+            }
             batch_radix_swa_snapshot.clear();
         } catch (...) {
-            // Retain the host image if stream synchronization failed: leaking a
-            // bounded cache buffer is safer than freeing memory still used by DMA.
             std::fprintf(stderr,
-                         "[glimmer] batch-radix SWA snapshot retained after sync failure slot=%d\\n",
+                         "[glimmer] batch-radix SWA snapshot clear failed for slot=%d\\n",
                          slot);
         }
     }
@@ -7590,15 +7596,18 @@ struct GlimmerEngine::Impl {
     void clear_batch_radix_swa_snapshot() noexcept {
         try {
             std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
-            if (!batch_radix_swa_snapshot.valid()) {
-                batch_radix_swa_snapshot.clear();
-                return;
+            if (batch_radix_swa_snapshot.valid()) {
+                try {
+                    sync_all_gpu_streams();
+                } catch (...) {
+                    std::fprintf(stderr,
+                                 "[glimmer] batch-radix SWA stream sync failed during teardown\\n");
+                }
             }
-            sync_all_gpu_streams();
             batch_radix_swa_snapshot.clear();
         } catch (...) {
             std::fprintf(stderr,
-                         "[glimmer] batch-radix SWA snapshot retained after teardown sync failure\\n");
+                         "[glimmer] batch-radix SWA snapshot clear failed during teardown\\n");
         }
     }
 
@@ -7638,12 +7647,10 @@ struct GlimmerEngine::Impl {
         st.swa_oldest = 0;
         st.pos = 0;
         st.generated = 0;
-        if (streams_synchronized) {
-            try {
-                std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
-                batch_radix_swa_snapshot.clear();
-            } catch (...) {
-            }
+        try {
+            std::lock_guard<std::mutex> lock(batch_radix_swa_snapshot_mutex);
+            batch_radix_swa_snapshot.clear();
+        } catch (...) {
         }
     }
 
@@ -7788,6 +7795,9 @@ struct GlimmerEngine::Impl {
                     !w.batch_swa_v[static_cast<size_t>(l)]) return false;
             }
         }
+        // Complete prior ring users before overwrite. Synchronous H2D copies
+        // ensure the host snapshot is not referenced after this function returns.
+        sync_all_gpu_streams();
         const size_t slot_stride_bytes = layer_bytes;
         for (int dev = 0; dev < model.num_gpus; ++dev) {
             auto& w = ws[dev];
@@ -7800,10 +7810,10 @@ struct GlimmerEngine::Impl {
                 const size_t dst_off = static_cast<size_t>(slot) * slot_stride_bytes;
                 const auto& src_k = batch_radix_swa_snapshot.k[static_cast<size_t>(l)];
                 const auto& src_v = batch_radix_swa_snapshot.v[static_cast<size_t>(l)];
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dst_k + dst_off, src_k.data(),
-                                                   layer_bytes, cudaMemcpyHostToDevice, w.stream));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dst_v + dst_off, src_v.data(),
-                                                   layer_bytes, cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst_k + dst_off, src_k.data(),
+                                              layer_bytes, cudaMemcpyHostToDevice));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst_v + dst_off, src_v.data(),
+                                              layer_bytes, cudaMemcpyHostToDevice));
             }
         }
         return true;
@@ -8908,7 +8918,7 @@ struct GlimmerEngine::Impl {
             std::string perr;
             if (!prepare_slot_pages(slot, st.pos, 1, perr)) {
                 std::fprintf(stderr,
-                             "[glimmer] batch decode slot %d page admission failed: %s; cancelling slot\\n",
+                             "[glimmer] batch decode slot %d page admission failed: %s; cancelling slot\n",
                              slot, perr.empty() ? "unknown page allocation failure" : perr.c_str());
                 BatchSlotStep step;
                 step.slot = slot;
@@ -8977,12 +8987,12 @@ struct GlimmerEngine::Impl {
                     throw std::logic_error("stage pipeline host bank completion state mismatch");
                 }
                 std::fprintf(stderr,
-                             "[glimmer] stage-pipeline host-bank-reuse-wait bank=%d\\n",
+                             "[glimmer] stage-pipeline host-bank-reuse-wait bank=%d\n",
                              lease.wait_bank);
             }
             if (lease.overlap_bank >= 0) {
                 std::fprintf(stderr,
-                             "[glimmer] stage-pipeline host-bank-overlap bank=%d previous=%d\\n",
+                             "[glimmer] stage-pipeline host-bank-overlap bank=%d previous=%d\n",
                              lease.bank, lease.overlap_bank);
             }
             stage_input_bank = &bank;
@@ -9070,7 +9080,7 @@ struct GlimmerEngine::Impl {
                 for (int mb = 0; mb < stage_plan.microbatch_count; ++mb) {
                     const int row0 = mb * stage_plan.microbatch_rows;
                     std::fprintf(stderr,
-                                 "[glimmer] stage-pipeline microbatch-enqueue mb=%d/%d bank=%d\\n",
+                                 "[glimmer] stage-pipeline microbatch-enqueue mb=%d/%d bank=%d\n",
                                  mb, stage_plan.microbatch_count, stage_input_bank_index);
                     GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                     GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(
@@ -9106,7 +9116,7 @@ struct GlimmerEngine::Impl {
                         }
                         if (pending_handoffs > 0) {
                             std::fprintf(stderr,
-                                         "[glimmer] stage-pipeline overlap previous_mb=%d next_mb=%d pending_handoffs=%d/3\\n",
+                                         "[glimmer] stage-pipeline overlap previous_mb=%d next_mb=%d pending_handoffs=%d/3\n",
                                          mb, mb + 1, pending_handoffs);
                         }
                     }
