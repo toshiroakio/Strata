@@ -8721,12 +8721,16 @@ struct GlimmerEngine::Impl {
                 slot, prompt_ids.data(), n_prompt, nullptr, batch_radix_read_active);
             if (batch_radix_read_active) {
                 std::fprintf(stderr,
-                             "[glimmer] batch-radix publish slot=%d pages=%lld total_published=%llu "
-                             "lookups=%llu hit_requests=%llu\n",
+                             "[glimmer] batch-radix publish slot=%d pages=%lld total_published_pages=%llu "
+                             "read_ready_pages=%llu lookup_requests=%llu hit_requests=%llu "
+                             "bound_pages=%llu checkpoint_misses=%llu\\n",
                              slot, static_cast<long long>(published_pages),
                              static_cast<unsigned long long>(kv_pool.radix_published_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_read_ready_pages),
                              static_cast<unsigned long long>(kv_pool.radix_lookup_requests),
-                             static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests));
+                             static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests),
+                             static_cast<unsigned long long>(kv_pool.radix_bound_pages),
+                             static_cast<unsigned long long>(kv_pool.radix_checkpoint_miss_requests));
             }
         }
 
