@@ -23,6 +23,7 @@
 #include <limits>
 #include <string>
 #include <unordered_map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -31,7 +32,104 @@ namespace strata::glimmer {
 inline constexpr int64_t kKvPageTokens = 64;
 inline constexpr int64_t kKvGlobalLayers = 13;
 inline constexpr int64_t kKvSsdSlabTokens = 4096;
+
 inline constexpr size_t  kKvDirectAlignBytes = 16384; // 16 KiB O_DIRECT alignment
+
+// A small, host-only scope guard used by batch admission to release slot-owned
+// resources if a CUDA call throws while an admission is in flight.
+template <typename F>
+class GlimmerScopeExit {
+public:
+    explicit GlimmerScopeExit(F&& fn) noexcept(std::is_nothrow_move_constructible<F>::value)
+        : fn_(std::forward<F>(fn)) {}
+    GlimmerScopeExit(const GlimmerScopeExit&) = delete;
+    GlimmerScopeExit& operator=(const GlimmerScopeExit&) = delete;
+    GlimmerScopeExit(GlimmerScopeExit&& other) noexcept(std::is_nothrow_move_constructible<F>::value)
+        : fn_(std::move(other.fn_)), active_(other.active_) {
+        other.active_ = false;
+    }
+    ~GlimmerScopeExit() noexcept {
+        if (!active_) return;
+        try {
+            fn_();
+        } catch (...) {
+            // Cleanup guards must never replace the original admission exception.
+        }
+    }
+    void dismiss() noexcept { active_ = false; }
+
+private:
+    F fn_;
+    bool active_ = true;
+};
+
+template <typename F>
+auto make_glimmer_scope_exit(F&& fn) {
+    using Fn = typename std::decay<F>::type;
+    return GlimmerScopeExit<Fn>(Fn(std::forward<F>(fn)));
+}
+
+// Host-side copy of one slot's SWA ring. It is tagged with the source slot and
+// cache format so cancellation/finish/mode changes can retire the right image.
+struct BatchRadixSwaSnapshot {
+    std::vector<int32_t> prefix_tokens;
+    int ring_cap = 0;
+    int owner_slot = -1;
+    int swa_mode_id = -1;
+    size_t bytes = 0;
+    std::vector<std::vector<uint8_t>> k;
+    std::vector<std::vector<uint8_t>> v;
+
+    bool valid() const noexcept {
+        return !prefix_tokens.empty() && ring_cap > 0 && owner_slot >= 0;
+    }
+
+    size_t retained_capacity_bytes() const noexcept {
+        size_t total = prefix_tokens.capacity() * sizeof(int32_t);
+        auto add = [&total](size_t n) {
+            total = n > (std::numeric_limits<size_t>::max() - total)
+                        ? std::numeric_limits<size_t>::max()
+                        : total + n;
+        };
+        for (const auto& layer : k) add(layer.capacity());
+        for (const auto& layer : v) add(layer.capacity());
+        return total;
+    }
+
+    void clear() noexcept {
+        std::vector<int32_t>().swap(prefix_tokens);
+        for (auto& layer : k) std::vector<uint8_t>().swap(layer);
+        for (auto& layer : v) std::vector<uint8_t>().swap(layer);
+        std::vector<std::vector<uint8_t>>().swap(k);
+        std::vector<std::vector<uint8_t>>().swap(v);
+        ring_cap = 0;
+        owner_slot = -1;
+        swa_mode_id = -1;
+        bytes = 0;
+    }
+
+    bool clear_if_owned_by(int slot) noexcept {
+        if (owner_slot != slot) return false;
+        clear();
+        return true;
+    }
+};
+
+// Copy only [0, min(valid_rows, ring_cap)) from a physical SWA ring and zero
+// every invalid tail byte. For valid_rows >= ring_cap the whole ring is copied.
+inline bool copy_swa_ring_rows_zero_tail(uint8_t* dst, const uint8_t* src,
+                                         size_t ring_cap, size_t valid_rows,
+                                         size_t row_bytes) noexcept {
+    if (!dst || ring_cap == 0 || row_bytes == 0) return false;
+    if (ring_cap > std::numeric_limits<size_t>::max() / row_bytes) return false;
+    const size_t total_bytes = ring_cap * row_bytes;
+    const size_t copied_rows = std::min(ring_cap, valid_rows);
+    const size_t copied_bytes = copied_rows * row_bytes;
+    if (copied_bytes > 0 && !src) return false;
+    std::memset(dst, 0, total_bytes);
+    if (copied_bytes > 0) std::memcpy(dst, src, copied_bytes);
+    return true;
+}
 
 // Pick the last full-page checkpoint strictly before the prompt's final token.
 // At this position the complete SWA ring can be snapshotted and later restored,
