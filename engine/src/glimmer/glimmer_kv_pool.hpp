@@ -140,8 +140,9 @@ struct SharedKvPageCore {
     uint64_t prefix_shared_pages = 0;
     uint64_t radix_matched_pages = 0;          // exact page matches found by lookup
     uint64_t radix_chain_miss_requests = 0;    // lookup stopped at the first missing page
-    uint64_t radix_lookup_requests = 0;        // batch prefix lookup requests
+    uint64_t radix_lookup_requests = 0;        // all eligible Radix-read admission requests
     uint64_t radix_lookup_hit_requests = 0;    // requests whose SWA checkpoint was restored
+    uint64_t radix_checkpoint_miss_requests = 0; // no compatible saved SWA checkpoint
     uint64_t radix_bound_pages = 0;            // pages actually retained for reuse
     uint64_t radix_exact_mismatches = 0;       // hash matched, exact token page did not
     uint64_t radix_published_pages = 0;        // all published pages, including publish-only
@@ -182,6 +183,7 @@ struct SharedKvPageCore {
         radix_chain_miss_requests = 0;
         radix_lookup_requests = 0;
         radix_lookup_hit_requests = 0;
+        radix_checkpoint_miss_requests = 0;
         radix_bound_pages = 0;
         radix_exact_mismatches = 0;
         radix_published_pages = 0;
@@ -461,7 +463,6 @@ struct SharedKvPageCore {
                                         uint64_t defer_fence = 0,
                                         int64_t max_match_pages = -1) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
-        ++radix_lookup_requests;
         int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
         if (max_match_pages >= 0) n_full = std::min(n_full, max_match_pages);
         if (n_full <= 0) return 0;
