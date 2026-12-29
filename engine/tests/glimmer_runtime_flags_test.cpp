@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
+#include <vector>
 
 // Per-test failure accounting: CHECK records a failed expectation and keeps
 // running, so one bad expectation cannot silence the remaining tests behind a
@@ -790,6 +792,7 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     CHECK(publish_only.radix_exact_mismatches == 1);
 }
 
+
 void test_radix_cow_and_active_eviction_lifetime() {
     SharedKvPageCore pool;
     pool.init(3, 2, 2, 64);
@@ -837,6 +840,133 @@ void test_radix_cow_and_active_eviction_lifetime() {
     CHECK(pool.free_pages() == 3);
 }
 
+void test_batch_admission_exception_cleanup_guard() {
+    SharedKvPageCore pool;
+    pool.init(4, 1, 1, 64);
+    CHECK(pool.prepare_write(0, 0, 64).ok);
+    std::vector<int32_t> tokens(64);
+    for (int i = 0; i < 64; ++i) tokens[static_cast<std::size_t>(i)] = i + 700;
+    CHECK(pool.publish_radix_prefix(0, tokens.data(), 64, nullptr, true) == 1);
+
+    struct TestSlotState {
+        bool active = true;
+        int pos = 64;
+        std::vector<int32_t> all_tokens = std::vector<int32_t>(64, 7);
+        std::vector<int32_t> pen_hist = std::vector<int32_t>(4, 7);
+    } st;
+
+    bool original_exception_caught = false;
+    try {
+        auto cleanup = strata::glimmer::make_glimmer_scope_exit([&]() noexcept {
+            pool.release_from(0, 0);
+            pool.evict_idle_cached(pool.total_pages);
+            st.active = false;
+            st.pos = 0;
+            st.all_tokens.clear();
+            st.pen_hist.clear();
+        });
+        throw std::runtime_error("injected snapshot transfer failure");
+    } catch (const std::runtime_error&) {
+        original_exception_caught = true;
+    }
+
+    CHECK(original_exception_caught);
+    CHECK(!st.active);
+    CHECK(st.pos == 0);
+    CHECK(st.all_tokens.empty());
+    CHECK(st.pen_hist.empty());
+    CHECK(pool.used_pages == 0);
+    CHECK(pool.free_pages() == pool.total_pages);
+    CHECK(pool.radix_map.empty());
+    CHECK(pool.radix_tokens.empty());
+}
+
+void test_batch_radix_snapshot_release_lifecycle() {
+    strata::glimmer::BatchRadixSwaSnapshot snapshot;
+    size_t max_retained_capacity = 0;
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        const size_t ring_cap = (cycle & 1) ? 2368u : 2304u;
+        const int owner_slot = cycle % 4;
+        const int swa_mode_id = cycle % 3;
+        const size_t prefix_tokens = static_cast<size_t>(64 + cycle * 64);
+
+        snapshot.prefix_tokens.resize(prefix_tokens);
+        for (size_t i = 0; i < prefix_tokens; ++i) {
+            snapshot.prefix_tokens[i] = static_cast<int32_t>(cycle * 100000 + static_cast<int>(i));
+        }
+        snapshot.ring_cap = static_cast<int>(ring_cap);
+        snapshot.owner_slot = owner_slot;
+        snapshot.swa_mode_id = swa_mode_id;
+        snapshot.k.resize(2);
+        snapshot.v.resize(2);
+        for (auto& layer : snapshot.k) layer.assign(ring_cap * 4u, 0x5a);
+        for (auto& layer : snapshot.v) layer.assign(ring_cap * 4u, 0xa5);
+        snapshot.bytes = ring_cap * 4u * 4u * 2u;
+
+        CHECK(snapshot.valid());
+        CHECK(snapshot.owner_slot == owner_slot);
+        CHECK(snapshot.swa_mode_id == swa_mode_id);
+        CHECK(snapshot.bytes <= 256ull * 1024ull * 1024ull);
+        const size_t retained = snapshot.retained_capacity_bytes();
+        CHECK(retained >= snapshot.bytes);
+        CHECK(retained <= 256ull * 1024ull * 1024ull);
+        if (retained > max_retained_capacity) max_retained_capacity = retained;
+
+        // A different slot's cancel must not retire this shared cache image.
+        CHECK(!snapshot.clear_if_owned_by((owner_slot + 1) % 4));
+        CHECK(snapshot.valid());
+        // Owner cancel/finish releases both data and vector capacities.
+        CHECK(snapshot.clear_if_owned_by(owner_slot));
+        CHECK(!snapshot.valid());
+        CHECK(snapshot.prefix_tokens.empty());
+        CHECK(snapshot.k.empty());
+        CHECK(snapshot.v.empty());
+        CHECK(snapshot.retained_capacity_bytes() == 0);
+        CHECK(snapshot.bytes == 0);
+        CHECK(snapshot.ring_cap == 0);
+        CHECK(snapshot.owner_slot == -1);
+        CHECK(snapshot.swa_mode_id == -1);
+    }
+    CHECK(max_retained_capacity <= 256ull * 1024ull * 1024ull);
+}
+
+void test_batch_radix_swa_snapshot_zero_tail_boundaries() {
+    const size_t row_bytes = 3;
+    const size_t capacities[] = {2304u, 2368u};
+    for (size_t ring_cap : capacities) {
+        std::vector<uint8_t> source(ring_cap * row_bytes);
+        for (size_t i = 0; i < source.size(); ++i) {
+            source[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+        }
+
+        const size_t cases[] = {
+            0u, 1u, ring_cap - 1u, ring_cap, ring_cap + 1u,
+            2367u, 2368u, 2369u
+        };
+        for (size_t valid_rows : cases) {
+            std::vector<uint8_t> snapshot(ring_cap * row_bytes, 0xffu);
+            CHECK(strata::glimmer::copy_swa_ring_rows_zero_tail(
+                snapshot.data(), source.data(), ring_cap, valid_rows, row_bytes));
+
+            const size_t copied_rows = std::min(ring_cap, valid_rows);
+            for (size_t row = 0; row < ring_cap; ++row) {
+                for (size_t byte = 0; byte < row_bytes; ++byte) {
+                    const size_t index = row * row_bytes + byte;
+                    if (row < copied_rows) {
+                        CHECK(snapshot[index] == source[index]);
+                    } else {
+                        CHECK(snapshot[index] == 0u);
+                    }
+                }
+            }
+        }
+    }
+
+    uint8_t byte = 0xffu;
+    CHECK(!strata::glimmer::copy_swa_ring_rows_zero_tail(&byte, &byte, 0, 0, 1));
+    CHECK(!strata::glimmer::copy_swa_ring_rows_zero_tail(&byte, &byte, 1, 1, 0));
+}
+
 } // namespace
 
 int main() {
@@ -866,6 +996,9 @@ int main() {
     bad += run("admission_env_strict", test_admission_env_strict);
     bad += run("batch_radix_exact_tokens_and_swa_boundary", test_batch_radix_exact_tokens_and_swa_boundary);
     bad += run("radix_cow_and_active_eviction_lifetime", test_radix_cow_and_active_eviction_lifetime);
+    bad += run("batch_admission_exception_cleanup_guard", test_batch_admission_exception_cleanup_guard);
+    bad += run("batch_radix_snapshot_release_lifecycle", test_batch_radix_snapshot_release_lifecycle);
+    bad += run("batch_radix_swa_snapshot_zero_tail_boundaries", test_batch_radix_swa_snapshot_zero_tail_boundaries);
     bad += run("from_process_env_smoke", test_from_process_env_smoke);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,
