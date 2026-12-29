@@ -7760,11 +7760,18 @@ struct GlimmerEngine::Impl {
         return true;
     }
 
-    bool restore_batch_radix_swa_snapshot(int slot) {
+    bool restore_batch_radix_swa_snapshot(int slot,
+                                            const std::vector<int32_t>& expected_prefix,
+                                            int checkpoint_tokens) {
         std::lock_guard<std::mutex> snapshot_lock(batch_radix_swa_snapshot_mutex);
         if (slot < 0 || slot >= parallel_slots || !batch_radix_swa_snapshot.valid() ||
             batch_radix_swa_snapshot.ring_cap != batch_swa_cap ||
-            batch_radix_swa_snapshot.swa_mode_id != static_cast<int>(swa_kv_mode)) return false;
+            batch_radix_swa_snapshot.swa_mode_id != static_cast<int>(swa_kv_mode) ||
+            checkpoint_tokens <= 0 ||
+            batch_radix_swa_snapshot.prefix_tokens.size() != static_cast<size_t>(checkpoint_tokens) ||
+            static_cast<size_t>(checkpoint_tokens) > expected_prefix.size() ||
+            !std::equal(batch_radix_swa_snapshot.prefix_tokens.begin(),
+                        batch_radix_swa_snapshot.prefix_tokens.end(), expected_prefix.begin())) return false;
         const auto& cfg = model.cfg;
         const size_t row_bytes = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
         const size_t layer_bytes = static_cast<size_t>(batch_swa_cap) * row_bytes;
@@ -8664,7 +8671,7 @@ struct GlimmerEngine::Impl {
                 matched_pages = kv_pool.match_and_bind_radix_prefix(
                     slot, prompt_ids.data(), n_prompt, nullptr, batch_fence, required_pages);
                 if (matched_pages == required_pages && required_pages > 0) {
-                    if (restore_batch_radix_swa_snapshot(slot)) {
+                    if (restore_batch_radix_swa_snapshot(slot, prompt_ids, radix_checkpoint_tokens)) {
                         upload_slot_page_table_range(slot, 0, required_pages - 1);
                         reused = radix_checkpoint_tokens;
                         out_reused_tokens = reused;
