@@ -770,7 +770,7 @@ void test_batch_radix_exact_tokens_and_swa_boundary() {
     CHECK(pool.radix_matched_pages == 4);
     CHECK(pool.radix_chain_miss_requests == 2);
     CHECK(pool.radix_published_pages == 2);
-    CHECK(pool.radix_read_ready_pages == 2);
+    CHECK(pool.radix_read_ready_published_pages == 2);
 
     // The disabled/default publish-only mode must not retain exact token pages;
     // a later read fails closed rather than binding a hash-only cache entry.
