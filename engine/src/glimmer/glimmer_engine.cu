@@ -7581,14 +7581,14 @@ struct GlimmerEngine::Impl {
                     sync_all_gpu_streams();
                 } catch (...) {
                     std::fprintf(stderr,
-                                 "[glimmer] batch-radix SWA stream sync failed during slot teardown=%d\\n",
+                                 "[glimmer] batch-radix SWA stream sync failed during slot teardown=%d\n",
                                  slot);
                 }
             }
             batch_radix_swa_snapshot.clear();
         } catch (...) {
             std::fprintf(stderr,
-                         "[glimmer] batch-radix SWA snapshot clear failed for slot=%d\\n",
+                         "[glimmer] batch-radix SWA snapshot clear failed for slot=%d\n",
                          slot);
         }
     }
@@ -7601,13 +7601,13 @@ struct GlimmerEngine::Impl {
                     sync_all_gpu_streams();
                 } catch (...) {
                     std::fprintf(stderr,
-                                 "[glimmer] batch-radix SWA stream sync failed during teardown\\n");
+                                 "[glimmer] batch-radix SWA stream sync failed during teardown\n");
                 }
             }
             batch_radix_swa_snapshot.clear();
         } catch (...) {
             std::fprintf(stderr,
-                         "[glimmer] batch-radix SWA snapshot clear failed during teardown\\n");
+                         "[glimmer] batch-radix SWA snapshot clear failed during teardown\n");
         }
     }
 
@@ -7784,7 +7784,7 @@ struct GlimmerEngine::Impl {
                 batch_radix_swa_snapshot.v[static_cast<size_t>(l)].size() != layer_bytes) return false;
         }
 
-        // Validate every destination before queuing the first H2D copy. A
+        // Validate every destination before issuing the first H2D copy. A
         // partial restore must never leave a mixed old/new ring behind.
         for (int dev = 0; dev < model.num_gpus; ++dev) {
             const auto& w = ws[dev];
