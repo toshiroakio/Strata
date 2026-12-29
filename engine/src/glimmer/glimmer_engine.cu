@@ -8390,6 +8390,7 @@ struct GlimmerEngine::Impl {
             n_prompt >= batch_swa_cap + static_cast<int>(kKvPageTokens)) {
             // BGEN currently carries text token IDs only. If multimodal batch
             // admission is added, its per-page image digests must be passed here.
+            const uint64_t exact_mismatches_before = kv_pool.radix_exact_mismatches;
             const int64_t matched_pages = kv_pool.match_and_bind_radix_prefix(
                 slot, prompt_ids.data(), n_prompt, nullptr, batch_fence);
             const int64_t safe_reuse_tokens = radix_swa_safe_reuse_tokens(
@@ -8408,17 +8409,32 @@ struct GlimmerEngine::Impl {
                 reused = static_cast<int>(safe_reuse_tokens);
                 out_reused_tokens = reused;
             }
+            const int64_t bound_pages = reused / static_cast<int>(kKvPageTokens);
+            const int64_t swa_trimmed_pages = std::max<int64_t>(0, matched_pages - bound_pages);
+            const double lookup_hit_rate_pct = kv_pool.radix_lookup_requests > 0
+                ? (100.0 * static_cast<double>(kv_pool.radix_lookup_hit_requests) /
+                   static_cast<double>(kv_pool.radix_lookup_requests)) : 0.0;
+            const double reuse_pct = n_prompt > 0
+                ? (100.0 * static_cast<double>(reused) / static_cast<double>(n_prompt)) : 0.0;
+            const char* match_reason = (matched_pages == 0)
+                ? (kv_pool.radix_exact_mismatches > exact_mismatches_before
+                       ? "exact_token_mismatch" : "cache_miss")
+                : (swa_trimmed_pages > 0 ? "swa_window_replayed" : "prefix_reused");
             std::fprintf(stderr,
-                         "[glimmer] batch-radix lookup slot=%d matched_pages=%lld reused_tokens=%d "
-                         "replay_tokens=%d lookup_requests=%llu hit_requests=%llu page_hits=%llu "
-                         "page_misses=%llu exact_mismatches=%llu image_digest=text-only\n",
-                         slot, static_cast<long long>(matched_pages), reused,
-                         n_prompt - reused,
+                         "[glimmer] batch-radix lookup slot=%d prompt_tokens=%d matched_pages=%lld "
+                         "bound_pages=%lld swa_trimmed_pages=%lld reused_tokens=%d reuse_pct=%.2f "
+                         "replay_tokens=%d lookup_requests=%llu hit_requests=%llu hit_rate_pct=%.2f "
+                         "page_hits=%llu page_misses=%llu exact_mismatches=%llu reason=%s "
+                         "image_digest=text-only\n",
+                         slot, n_prompt, static_cast<long long>(matched_pages), bound_pages,
+                         swa_trimmed_pages, reused, reuse_pct, n_prompt - reused,
                          static_cast<unsigned long long>(kv_pool.radix_lookup_requests),
                          static_cast<unsigned long long>(kv_pool.radix_lookup_hit_requests),
+                         lookup_hit_rate_pct,
                          static_cast<unsigned long long>(kv_pool.radix_hits),
                          static_cast<unsigned long long>(kv_pool.radix_misses),
-                         static_cast<unsigned long long>(kv_pool.radix_exact_mismatches));
+                         static_cast<unsigned long long>(kv_pool.radix_exact_mismatches),
+                         match_reason);
         }
 
         if (reused == 0) {
