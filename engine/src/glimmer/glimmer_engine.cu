@@ -1130,6 +1130,14 @@ struct DeviceWorkspace {
     bool volta_tables_init = false;
     bool volta_v70_scratch_init = false;
     cudaStream_t stream = nullptr;
+    // Opt-in dequant/GEMM overlap for the pre-SM80 tiled prefill (section 4c,
+    // GLIMMER_EXPERIMENTAL_PREFILL_DEQ_GEMM_OVERLAP). Created only when the flag is on;
+    // nullptr on the default path. The dequant of tile i runs here while the GEMM of
+    // tile i-1 runs on w.stream; the event rings keep the double-buffered panel order.
+    cudaStream_t deq_stream = nullptr;
+    CudaEventGuard ev_deq_enter;
+    CudaEventGuard ev_deq_done[2];
+    CudaEventGuard ev_gemm_done[2];
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
     cublasHandle_t cublas = nullptr;
@@ -1279,7 +1287,7 @@ struct DeviceWorkspace {
     ~DeviceWorkspace() { free_all(); }
 
     void free_all() {
-        const bool any_gpu = (stream || copy_out_stream || copy_in_stream || cublas || lt ||
+        const bool any_gpu = (stream || deq_stream || copy_out_stream || copy_in_stream || cublas || lt ||
                               ev_emb_h2d || ev_tok_h2d || !ptrs_.empty() || !vmm_k.empty() || !vmm_v.empty());
         if (any_gpu) cudaSetDevice(dev);
         fp8_cache.clear();
@@ -1289,6 +1297,11 @@ struct DeviceWorkspace {
         sm120_w2.release();
         ev_emb_h2d.reset();
         ev_tok_h2d.reset();
+        ev_deq_enter.reset();
+        ev_deq_done[0].reset();
+        ev_deq_done[1].reset();
+        ev_gemm_done[0].reset();
+        ev_gemm_done[1].reset();
         ev_x_ready.reset();
         ev_d2h_done.reset();
         ev_h2d_done.reset();
@@ -1321,6 +1334,7 @@ struct DeviceWorkspace {
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (copy_out_stream) { cudaStreamDestroy(copy_out_stream); copy_out_stream = nullptr; }
         if (copy_in_stream) { cudaStreamDestroy(copy_in_stream); copy_in_stream = nullptr; }
+        if (deq_stream) { cudaStreamDestroy(deq_stream); deq_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         alloc_bytes = 0;
     }
@@ -3112,6 +3126,15 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
             w.ev_tok_h2d.create(d, cudaEventDisableTiming);
+            if (flags.prefill_deq_gemm_overlap) {
+                // Opt-in dequant/GEMM overlap for the pre-SM80 tiled prefill (section 4c).
+                GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.deq_stream, cudaStreamNonBlocking));
+                w.ev_deq_enter.create(d, cudaEventDisableTiming);
+                w.ev_deq_done[0].create(d, cudaEventDisableTiming);
+                w.ev_deq_done[1].create(d, cudaEventDisableTiming);
+                w.ev_gemm_done[0].create(d, cudaEventDisableTiming);
+                w.ev_gemm_done[1].create(d, cudaEventDisableTiming);
+            }
             if (cublasCreate(&w.cublas) != CUBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("cublasCreate failed");
             }
@@ -5372,19 +5395,51 @@ struct GlimmerEngine::Impl {
         }
         const float alpha = nvfp4_s;
         const float beta = 0.0f;
+        // Opt-in overlap (GLIMMER_EXPERIMENTAL_PREFILL_DEQ_GEMM_OVERLAP, default off):
+        // run the dequant of tile i on w.deq_stream while the GEMM of tile i-1 runs on
+        // w.stream. The panels are already double-buffered (ti & 1); two event rings keep
+        // the hazards ordered: GEMM(i) waits for dequant(i) (ev_deq_done), and dequant(i)
+        // waits for GEMM(i-2) before reusing its panel (ev_gemm_done). ev_deq_enter orders
+        // the first dequant after everything already queued on w.stream (previous calls'
+        // GEMMs may still be reading these panels). The dequant stream only touches the
+        // private tile_deq_buf panels and read-only weights; every GEMM stays on w.stream,
+        // so attention, KV writes, the P2P handoff and the batch fence keep their order.
+        // Skipped while w.stream is captured (CUDA graphs do not see a foreign stream).
+        const int n_tiles = (N + max_tile_rows - 1) / max_tile_rows;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const cudaError_t cap_q = cudaStreamIsCapturing(w.stream, &cap_status);
+        const bool deq_overlap = flags.prefill_deq_gemm_overlap && w.deq_stream != nullptr &&
+                                 n_tiles >= 2 && cap_q == cudaSuccess &&
+                                 cap_status == cudaStreamCaptureStatusNone;
+        if (deq_overlap) {
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_deq_enter.get(), w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.deq_stream, w.ev_deq_enter.get(), 0));
+        }
         for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
             const int tile_n = std::min(max_tile_rows, N - row0);
             auto* panel = reinterpret_cast<__half*>(
                 w.tile_deq_buf + static_cast<size_t>(ti & 1) * DeviceWorkspace::kTileDeqPanelBytes);
+            cudaStream_t deq_stream = w.stream;
+            if (deq_overlap) {
+                if (ti >= 2) {
+                    // Panel (ti & 1) was last read by the GEMM of tile ti-2; wait for it.
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.deq_stream, w.ev_gemm_done[ti & 1].get(), 0));
+                }
+                deq_stream = w.deq_stream;
+            }
             const bool deq_ok = tiled86::is_inplace_tiled(mat.sm86_tiled_kind)
-                ? tiled86::launch_dequant_tiled_fp16(mat.sm86_tiled_kind, mat.d_ptr, panel, row0, tile_n, K, w.stream)
+                ? tiled86::launch_dequant_tiled_fp16(mat.sm86_tiled_kind, mat.d_ptr, panel, row0, tile_n, K, deq_stream)
                 : (r4_tiled_ptr(mat) != nullptr
-                    ? tiled86::launch_dequant_r4_tiled_fp16(mat.repack_mode, r4_tiled_ptr(mat), panel, row0, tile_n, K, w.stream)
+                    ? tiled86::launch_dequant_r4_tiled_fp16(mat.repack_mode, r4_tiled_ptr(mat), panel, row0, tile_n, K, deq_stream)
                     : ((mat.d_repack != nullptr && mat.repack_mode >= 0)
-                        ? r4::launch_dequant_r4_tile_fp16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, w.stream)
-                        : glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)));
+                        ? r4::launch_dequant_r4_tile_fp16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, deq_stream)
+                        : glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, deq_stream)));
             if (!deq_ok) {
                 throw std::runtime_error("glimmer_dequant_tile_fp16 failed for qtype=" + std::to_string(qt));
+            }
+            if (deq_overlap) {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_deq_done[ti & 1].get(), w.deq_stream));
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.ev_deq_done[ti & 1].get(), 0));
             }
             const auto st = cublasGemmEx(
                 w.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -5396,6 +5451,9 @@ struct GlimmerEngine::Impl {
             if (st != CUBLAS_STATUS_SUCCESS) {
                 throw CudaError("cublasGemmEx tiled FP16 prefill failed status=" + std::to_string(int(st)) +
                                 " qtype=" + std::to_string(qt));
+            }
+            if (deq_overlap) {
+                GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_gemm_done[ti & 1].get(), w.stream));
             }
         }
     }

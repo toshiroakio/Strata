@@ -217,6 +217,7 @@ void test_defaults() {
     CHECK(!f.volta_paged_splitk);
     CHECK(!f.stage_pipeline);
     CHECK(!f.stage_graphs);
+    CHECK(!f.prefill_deq_gemm_overlap);
     CHECK(!f.vision_gpu_fast);
     CHECK(!f.vision_gpu_resident);
     CHECK(f.vision_fast_mode() == VisionFastMode::Off);
@@ -262,6 +263,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
         {"GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ", "ON"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
+        {"GLIMMER_EXPERIMENTAL_PREFILL_DEQ_GEMM_OVERLAP", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_GRAPHS", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
@@ -306,6 +308,7 @@ void test_all_env_vars_parsed() {
     CHECK(f.batch_sync_consolidate);
     CHECK(f.batch_radix_read);
     CHECK(f.volta_paged_splitk);
+    CHECK(f.prefill_deq_gemm_overlap);
     CHECK(f.stage_pipeline);
     CHECK(f.stage_graphs);
     CHECK(f.vision_gpu_fast);
