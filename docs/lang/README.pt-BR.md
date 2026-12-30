@@ -16,12 +16,12 @@
 
 <p align="center">
   <a href="https://github.com/toshiroakio/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/toshiroakio/Strata?label=download&color=0ab887" alt="Baixar o Strata"></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="Licença MIT"></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/github/license/toshiroakio/Strata" alt="Licença MIT"></a>
   <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Apoie o Strata no GitHub Sponsors"></a>
   <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Apoie o Strata no Buy Me a Coffee"></a>
 </p>
 
-<p align="center"><sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a> · <b>Português</b> · <a href="README.pl.md">Polski</a> · <a href="README.ru.md">Русский</a></sub></p>
+<p align="center"><sub><a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a> · <b>Português</b> · <a href="README.pl.md">Polski</a></sub></p>
 
 **Gratuito, de código aberto e seu para executar.** Use o Strata no desktop ou com suas ferramentas de programação favoritas. Não precisa de conta.
 
@@ -176,7 +176,13 @@ Não sabe o que cabe? [Escolha um modelo para o seu computador](../MODELS.md#pic
 
 Instale o aplicativo, escolha um modelo e comece a conversar. Há um instalador por sistema. Na primeira vez que abre, o aplicativo baixa o motor da sua placa de vídeo. [Ajuda com o instalador](../INSTALL.md#the-app).
 
-<sub>Arquivos: `Strata-0.2.44-windows-x64-setup.exe` · `Strata-0.2.44-linux-x86_64.AppImage` · `Strata-0.2.44-macos-arm64.dmg`</sub>
+**Windows (WinGet):**
+
+```powershell
+winget install Niko1221.Strata
+```
+
+<sub>Arquivos: `Strata-0.2.46-windows-x64-setup.exe` · `Strata-0.2.46-linux-x86_64.AppImage` · `Strata-0.2.46-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplicativo de desktop do Strata com um chat e uma prévia do código ao vivo lado a lado">
