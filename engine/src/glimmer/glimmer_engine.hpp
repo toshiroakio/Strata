@@ -1,6 +1,7 @@
 #pragma once
 // engine/src/glimmer/glimmer_engine.hpp - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU engine
 
+#include "glimmer_admission.hpp"
 #include "glimmer_model.hpp"
 #include <cstdint>
 #include <functional>
@@ -73,7 +74,7 @@ struct GlimmerEngineOptions {
     int cpu_ffn_groups = -1;                // -1 = auto from planner (0 on >=12-16G, 16..36 on 8-10G), 0..78 explicit
     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
-    int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
+    int split_layer = 0;                    // 0 = auto; dual-GPU override (3/4-GPU cuts come from the planner)
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;
     bool disable_tc16 = false;
@@ -87,6 +88,8 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    int slot_cache_mib = 0;                 // Host-RAM conversation slot KV cache budget in MiB (0 = off; #11341/#11286)
+    int tp_mode = -1;                       // Dual-GPU mode: -1 = auto, 0 = layer-split, 1 = 2-GPU tensor parallel
 };
 
 struct BatchSlotStep {
@@ -113,7 +116,10 @@ struct EngineRuntimeInfo {
     bool suffix_enabled = false;
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
-    size_t vram_bytes[2] = {0, 0};
+    bool tp_active = false;
+    bool kv_headmajor_fp16 = false;
+    int slot_cache_mib = 0;
+    size_t vram_bytes[4] = {0, 0, 0, 0};   // fork: 4 GPUs (OOB fix 467b3cda3 class)
     size_t host_ffn_bytes = 0;
 };
 
@@ -215,6 +221,16 @@ public:
 
     // Number of currently active batch slots.
     int batch_active_count() const;
+
+    // ---- Slot-fairness admission policy (opt-in; see glimmer_admission.hpp) ----
+    // Set before serving. Defaults (no length cap, no interleaving) keep the
+    // historical synchronous admission path bit-identical.
+    void set_admit_policy(const AdmissionPolicy& policy);
+    // Hook invoked between prefill chunks while interleaving is enabled; the
+    // argument is the slot being admitted. Passing an empty hook disables
+    // yielding. The hook runs on the serving thread inside batch_admit and
+    // typically calls batch_step for the other active slots.
+    void set_admit_yield_hook(AdmitYieldHook hook);
 
     // Run a self-contained C1..CN multi-request benchmark (N identical or distinct prompts in parallel) and return
     // aggregate decode tok/s + per-slot generated tokens (used for C1==C64 parity & C8/C16/C32/C64 speed sweeps).

@@ -495,31 +495,29 @@ public:
         return m;
     }
 
-    /// Reads entry `serial` back into `out` (the identity checked) and removes the entry.  A layer split's conversation is one
-    /// file per stage: the first stage's file is bounded by `limits`, a later stage's by its RAM preflight only - the caller
-    /// validates every stage image against its runtime.  False: `out` is unchanged and the entry is gone (or was not there).
-    /// The files are read outside the lock: the entry leaves the list first.  A persistent tier keeps an entry that was refused
-    /// only for RAM (`*ram_short`: limits.admit said no, or an allocation failed): the files are intact and read back once RAM allows.
+    /// Reads entry `serial` back into `out` (the identity checked) and removes the entry on success
+    /// (unless persistent or peer). False: `out` is unchanged. Both persistent and default temporary tiers keep an entry
+    /// that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation failed): the files stay intact
+    /// and read back once RAM allows (Q4-73 / #8357). A layer split's conversation is one file per stage: the first
+    /// stage's file is bounded by `limits`, a later stage's by its RAM preflight only - the caller validates every stage
+    /// image against its runtime. The files are read outside the lock.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error, bool* ram_short = nullptr) {
         if (ram_short) *ram_short = false;
         Entry e;
-        bool keep = false;
+        bool keep_after_ok = false;
+        bool peer = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             e.serial = serial; e.file = entries_[i].file; e.parts = entries_[i].parts;
-            const bool peer = entries_[i].peer;
-            keep = peer || ns_.persistent();
+            peer = entries_[i].peer;
+            keep_after_ok = peer || ns_.persistent();
             entries_[i].used = ++tick_;
-            if (!peer) {   // kept: a restart finds it again; the next spill that extends it replaces it
+            if (!peer && ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
                 std::error_code ec;
                 std::filesystem::last_write_time(meta_path(e.file), std::filesystem::file_time_type::clock::now(), ec);
-            }
-            if (!keep) {
-                budget_.drop(entries_[i].bytes);
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
         // The stage files sit beside the entry's first stage (`e.file`), in whichever folder it came from - ours or a peer's.
@@ -547,9 +545,14 @@ public:
         }
         const bool short_of_ram = !ok && st.error == SessionError::memory;
         if (ram_short) *ram_short = short_of_ram;
-        if (!keep) {
-            remove_files(e);
-        } else if (!ok && !short_of_ram) {
+        if (ok) {
+            if (!keep_after_ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                const size_t i = index_locked(serial);
+                if (i != SIZE_MAX) drop_locked(i);
+            }
+            out = std::move(image);
+        } else if (!short_of_ram) {
             std::lock_guard<std::mutex> lk(mu_);
             const size_t i = index_locked(serial);
             if (i != SIZE_MAX) {
@@ -557,7 +560,6 @@ public:
                 else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
             }
         }
-        if (ok) out = std::move(image);
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {
@@ -584,15 +586,18 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {},
+                                        uint64_t keep_serial = 0) {
 #else
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
-                                        const std::vector<ConversationCheckpoint>& checks = {}) {
+                                        const std::vector<ConversationCheckpoint>& checks = {}, uint64_t keep_serial = 0) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
+            if (keep_serial != 0 && entries_[i].serial == keep_serial) continue;
+            else
 #ifdef STRATA_WITH_LOOP
             if (!(ns_.persistent() && same_live(entries_[i], ids, imgs, cvec, loop_key)) &&
                 superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }

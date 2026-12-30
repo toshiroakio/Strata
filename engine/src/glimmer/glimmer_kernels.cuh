@@ -629,7 +629,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
                                   __half* __restrict__ cache_k, __half* __restrict__ cache_v,
                                   const int* __restrict__ d_pos, int max_seq, int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base, bool use_rope, int sw_win,
-                                  bool interleaved_rope = true) {
+                                  bool interleaved_rope = true, int hm_cap = 0) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -683,7 +683,9 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
     } else {
         const int abs_pos = pos0 + row;
         const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
-        const size_t dst_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim;
+        const size_t dst_off = (hm_cap > 0)
+            ? (static_cast<size_t>(kv_h) * static_cast<size_t>(hm_cap) + static_cast<size_t>(slot)) * head_dim
+            : (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim;
         cache_k[dst_off + i0] = __float2half_rn(x0);
         cache_k[dst_off + i1] = __float2half_rn(x1);
         const float* vr = v + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
@@ -6986,7 +6988,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     int page_size,
     int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true, int hm_cap = 0) {
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -7074,7 +7076,9 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     if constexpr (FMT == KvCacheFmt::Fp16) {
         __half* ck = static_cast<__half*>(cache_k);
         __half* cv = static_cast<__half*>(cache_v);
-        const size_t dst_off = (phys_slot * static_cast<size_t>(n_kv) + static_cast<size_t>(kv_h)) * head_dim;
+        const size_t dst_off = (!PAGED && hm_cap > 0)
+            ? (static_cast<size_t>(kv_h) * static_cast<size_t>(hm_cap) + phys_slot) * head_dim
+            : (phys_slot * static_cast<size_t>(n_kv) + static_cast<size_t>(kv_h)) * head_dim;
         ck[dst_off + i0] = __float2half_rn(x0);
         ck[dst_off + i1] = __float2half_rn(x1);
         cv[dst_off + i0] = __float2half_rn(vr[i0]);
@@ -7239,14 +7243,14 @@ inline void launch_qk_norm_rope_kv_stacked(
     void* cache_k, void* cache_v,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    cudaStream_t stream, bool interleaved_rope = true) {
+    cudaStream_t stream, bool interleaved_rope = true, int hm_cap = 0) {
     const dim3 grid(static_cast<unsigned>((q ? n_head : 0) + n_kv), static_cast<unsigned>(T));
     const unsigned blk = static_cast<unsigned>(head_dim >> 1);
     switch (fmt) {
         case KvCacheFmt::Fp16:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Fp16, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, hm_cap);
             break;
         case KvCacheFmt::Q8_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q8_0, false><<<grid, blk, 0, stream>>>(
@@ -8094,6 +8098,109 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa16_paged_batched_decode(
 }
 #undef GLIMMER_GQA_SPLIT_LB
 
+// Volta Split-K paged decode. Each CTA owns one query head, slot and KV range;
+// partials use the same [B,n_head,split,head_dim] contract as k_gqa_split_reduce.
+template <KvCacheFmt FMT, bool IS_SWA>
+__global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_splitk(
+    const float* __restrict__ q, const void* __restrict__ cache_k, const void* __restrict__ cache_v,
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    const int* __restrict__ d_slot_ids, const int* __restrict__ d_slot_pos,
+    const int* __restrict__ d_page_tables, int max_pages_per_slot, int page_size,
+    int n_head, int n_kv, int head_dim, int sw_win, int swa_cap, float scale, int num_splits) {
+    constexpr int kWarps = 8, kWidth = 128;
+    const int h = static_cast<int>(blockIdx.x), b = static_cast<int>(blockIdx.y);
+    const int sp = static_cast<int>(blockIdx.z), tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const size_t rh = static_cast<size_t>(b) * n_head + h;
+    const size_t ml_off = rh * static_cast<size_t>(num_splits) + sp;
+    const size_t o_off = ml_off * static_cast<size_t>(head_dim);
+    const int slot = d_slot_ids[b], q_pos = d_slot_pos[b];
+    if (slot < 0 || q_pos < 0) {
+        if (tid == 0) { part_m[ml_off] = -INFINITY; part_l[ml_off] = 0.0f; }
+        for (int d = tid; d < head_dim; d += blockDim.x) part_o[o_off + d] = 0.0f;
+        return;
+    }
+    const int end_p = q_pos + 1;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? end_p - sw_win : 0;
+    const int n_pos = max(0, end_p - p0);
+    const int sp_start = (n_pos * sp) / num_splits;
+    const int sp_end = (n_pos * (sp + 1)) / num_splits;
+    const int sw_mask = IS_SWA ? sw_pow2_mask(swa_cap) : -1;
+    const int kvh = h / (n_head / n_kv);
+    const size_t qoff = rh * static_cast<size_t>(head_dim);
+    const float4 qv = *reinterpret_cast<const float4*>(q + qoff + 4 * lane);
+    const float q0 = qv.x, q1 = qv.y, q2 = qv.z, q3 = qv.w;
+    const int* slot_pt = IS_SWA ? nullptr : d_page_tables + static_cast<size_t>(slot) * max_pages_per_slot;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    for (int p = sp_start + warp; p < sp_end; p += kWarps) {
+        const int abs_k = p0 + p;
+        size_t phys_tok = 0;
+        if constexpr (IS_SWA) {
+            const int rslot = sw_slot_fast(abs_k, swa_cap, sw_mask);
+            phys_tok = static_cast<size_t>(slot) * swa_cap + static_cast<size_t>(rslot);
+        } else {
+            const int p_idx = (page_size == 64) ? (abs_k >> 6) : (abs_k / page_size);
+            const int p_off = (page_size == 64) ? (abs_k & 63) : (abs_k - p_idx * page_size);
+            const int phys_page = slot_pt[p_idx];
+            if (phys_page < 0) continue;
+            phys_tok = static_cast<size_t>(phys_page) * page_size + static_cast<size_t>(p_off);
+        }
+        float4 kf, vf;
+        kv_load_vec4<FMT>(cache_k, cache_v, phys_tok, kvh, n_kv, head_dim, lane, kf, vf);
+        const float score = lane_sum(fmaf(q0, kf.x, fmaf(q1, kf.y, fmaf(q2, kf.z, q3 * kf.w)))) * scale;
+        const float nm = fmaxf(m, score);
+        const float corr = (m > -INFINITY) ? expf(m - nm) : 0.0f;
+        const float ex = expf(score - nm);
+        l = l * corr + ex; m = nm;
+        a0 = fmaf(a0, corr, ex * vf.x); a1 = fmaf(a1, corr, ex * vf.y);
+        a2 = fmaf(a2, corr, ex * vf.z); a3 = fmaf(a3, corr, ex * vf.w);
+    }
+    __shared__ float sh[kWarps][kWidth];
+    __shared__ float sm[kWarps], sl[kWarps], sw[kWarps], smax, sdenom;
+    sh[warp][4 * lane + 0] = a0; sh[warp][4 * lane + 1] = a1;
+    sh[warp][4 * lane + 2] = a2; sh[warp][4 * lane + 3] = a3;
+    if (lane == 0) { sm[warp] = m; sl[warp] = l; }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) mx = fmaxf(mx, sm[w]);
+        float denom = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            sw[w] = (sm[w] > -INFINITY && sl[w] > 0.0f) ? expf(sm[w] - mx) : 0.0f;
+            denom = fmaf(sl[w], sw[w], denom);
+        }
+        smax = mx; sdenom = denom;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        part_m[ml_off] = (smax > -INFINITY && sdenom > 0.0f) ? smax : -INFINITY;
+        part_l[ml_off] = sdenom;
+    }
+    if (tid < head_dim) {
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) v = fmaf(sh[w][tid], sw[w], v);
+        part_o[o_off + static_cast<size_t>(tid)] = v;
+    }
+}
+
+template <KvCacheFmt FMT, bool IS_SWA>
+inline bool dispatch_paged_batched_decode_splitk(
+    const float* q, const void* cache_k, const void* cache_v,
+    float* part_o, float* part_m, float* part_l,
+    const int* d_slot_ids, const int* d_slot_pos, const int* d_page_tables,
+    int max_pages_per_slot, int page_size, int B, int n_head, int n_kv, int head_dim,
+    int sw_win, int swa_cap, float scale, int splits, cudaStream_t stream) {
+    const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(B), static_cast<unsigned>(splits));
+    k_gqa_paged_batched_decode_splitk<FMT, IS_SWA><<<grid, 256, 0, stream>>>(
+        q, cache_k, cache_v, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables,
+        max_pages_per_slot, page_size, n_head, n_kv, head_dim, sw_win, swa_cap, scale, splits);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // General warp-parallel batched paged decode fallback (for any n_head / n_kv ratio, head_dim == 128).
 // Grid: (n_head, B), Block: 256 (8 warps).
 template <KvCacheFmt FMT, bool IS_SWA>
@@ -8323,6 +8430,67 @@ inline void launch_gqa_paged_batched_decode(
     }
 }
 
+__global__ void k_apply_paged_attention_gate(float* out, const float* gate, size_t count) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) out[i] *= 1.0f / (1.0f + expf(-gate[i]));
+}
+
+// Volta-only paged Split-K path. Unsupported geometry or insufficient scratch returns false.
+inline bool launch_gqa_paged_batched_decode_volta_splitk(
+    KvCacheFmt fmt, const float* q, const void* cache_k, const void* cache_v,
+    const float* attn_gate, float* out, float* part_o, float* part_m, float* part_l,
+    size_t part_o_floats, size_t part_ml_cap,
+    const int* d_slot_ids, const int* d_slot_pos, const int* d_page_tables,
+    int max_pages_per_slot, int page_size, int B, int n_head, int n_kv, int head_dim,
+    int sw_win, int swa_cap, float scale, cudaStream_t stream) {
+    if (!q || !cache_k || !cache_v || !out || !d_slot_ids || !d_slot_pos ||
+        B <= 0 || n_head != 32 || n_kv != 2 || head_dim != 128 ||
+        page_size <= 0 || max_pages_per_slot <= 0 ||
+        part_o == nullptr || part_m == nullptr || part_l == nullptr) return false;
+    constexpr int splits = 32;
+    const size_t need_ml = static_cast<size_t>(B) * n_head * splits;
+    const size_t need_o = need_ml * head_dim;
+    if (need_ml > part_ml_cap || need_o > part_o_floats) return false;
+    const bool is_swa = (swa_cap > 0);
+    if (!is_swa && d_page_tables == nullptr) return false;
+    bool launched = false;
+#define GLIMMER_LAUNCH_PAGED_V70(FMT, SWA) \
+    dispatch_paged_batched_decode_splitk<KvCacheFmt::FMT, SWA>( \
+        q, cache_k, cache_v, part_o, part_m, part_l, d_slot_ids, d_slot_pos, d_page_tables, \
+        max_pages_per_slot, page_size, B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, splits, stream)
+    switch (fmt) {
+        case KvCacheFmt::Fp16:
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Fp16, true) : GLIMMER_LAUNCH_PAGED_V70(Fp16, false);
+            break;
+        case KvCacheFmt::Q8_0:
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q8_0, true) : GLIMMER_LAUNCH_PAGED_V70(Q8_0, false);
+            break;
+        case KvCacheFmt::Q5_0:
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q5_0, true) : GLIMMER_LAUNCH_PAGED_V70(Q5_0, false);
+            break;
+        case KvCacheFmt::Q4_0:
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q4_0, true) : GLIMMER_LAUNCH_PAGED_V70(Q4_0, false);
+            break;
+        case KvCacheFmt::Q4_1:
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(Q4_1, true) : GLIMMER_LAUNCH_PAGED_V70(Q4_1, false);
+            break;
+        case KvCacheFmt::NvFp4:
+            launched = is_swa ? GLIMMER_LAUNCH_PAGED_V70(NvFp4, true) : GLIMMER_LAUNCH_PAGED_V70(NvFp4, false);
+            break;
+        default:
+            return false;
+    }
+#undef GLIMMER_LAUNCH_PAGED_V70
+    if (!launched) return false;
+    launch_gqa_split_reduce(part_o, part_m, part_l, out, B, n_head, head_dim, splits, splits, stream);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (attn_gate != nullptr) {
+        const size_t count = static_cast<size_t>(B) * n_head * head_dim;
+        k_apply_paged_attention_gate<<<static_cast<unsigned>((count + 255u) / 256u), 256, 0, stream>>>(out, attn_gate, count);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return true;
+}
 // ============================================================================
 // Wave-3A Optimization Kernels:
 //   A) Fused RMSNorm -> Q8_1 and Residual + RMSNorm(post) + RMSNorm(pre) -> Q8_1
