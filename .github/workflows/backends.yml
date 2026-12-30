@@ -76,6 +76,7 @@ jobs:
           cmake --version | head -1
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -108,10 +109,11 @@ jobs:
       - name: Tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache python3
           cmake --version | head -1
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -127,9 +129,15 @@ jobs:
             -DCMAKE_CUDA_STANDARD=20 -DCMAKE_CUDA_STANDARD_REQUIRED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
       - name: Build strata-glimmer and host tests
-        run: cmake --build build --target strata-glimmer glimmer_multigpu_tests -j "$(nproc)"
-      - name: Run glimmer host tests
+        run: cmake --build build --target strata-glimmer glimmer_multigpu_tests glimmer_runtime_flags_tests glimmer_unit_tests --parallel 2
+      - name: Run Glimmer multi-GPU host tests
         run: ./build/glimmer_multigpu_tests
+      - name: Run Glimmer runtime flag host tests
+        run: MALLOC_CHECK_=3 ./build/glimmer_runtime_flags_tests
+      - name: Run Glimmer CUDA unit-test smoke (skips without a GPU)
+        run: ctest --test-dir build -R glimmer_unit_tests --output-on-failure
+      - name: Check Glimmer unit binary for MMQ symbols
+        run: python3 tools/check_no_mmq.py build/glimmer_unit_tests
       - name: Cache statistics
         run: ccache -s | head -8
 
@@ -146,6 +154,7 @@ jobs:
           cmake --version | head -1
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -183,6 +192,7 @@ jobs:
             intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -213,6 +223,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Tools
         run: brew install ninja ccache

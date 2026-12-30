@@ -7,7 +7,7 @@
 //   3. hand-computed expectations for targeted scenarios (fixed-byte overhead,
 //      one huge layer, a starved card, refusals, validation, overflow).
 
-#include "glimmer_multigpu.hpp"
+#include "glimmer_planner.hpp"
 
 #include <array>
 #include <cmath>
@@ -159,7 +159,7 @@ void test_validation_n_layers() {
     CHECK(has_substring(err, "invalid layer byte vector"), "size mismatch error message");
     CHECK(!plan_glimmer_multi_gpu_partition(2, three, usable, fixed, 1, out, err),
           "size mismatch (2 layers, 3 values) must be refused");
-    std::printf("[PASS] test_validation_n_layers\n");
+
 }
 
 void test_validation_n_gpus() {
@@ -180,7 +180,7 @@ void test_validation_n_gpus() {
     CHECK(!plan_glimmer_multi_gpu_partition(2, two, usable, fixed, 3, out, err),
           "n_gpus > n_layers must be refused");
     CHECK(has_substring(err, "requested GPU count"), "n_gpus>n_layers error message");
-    std::printf("[PASS] test_validation_n_gpus\n");
+
 }
 
 void test_refusal_no_vram() {
@@ -204,7 +204,7 @@ void test_refusal_no_vram() {
               "total layers > single-card usable must be refused");
         CHECK(has_substring(err, "no contiguous layer partition fits"), "single-card overflow error");
     }
-    std::printf("[PASS] test_refusal_no_vram\n");
+
 }
 
 void test_refusal_fixed_ge_usable() {
@@ -236,7 +236,7 @@ void test_refusal_fixed_ge_usable() {
               "usable == 0 must be refused");
         CHECK(has_substring(err, "no usable VRAM"), "usable==0 error");
     }
-    std::printf("[PASS] test_refusal_fixed_ge_usable\n");
+
 }
 
 void test_overflow_guard() {
@@ -249,7 +249,7 @@ void test_overflow_guard() {
     CHECK(!plan_glimmer_multi_gpu_partition(2, layers, usable, fixed, 1, out, err),
           "layer byte total overflow must be refused");
     CHECK(has_substring(err, "layer byte total overflow"), "overflow error message");
-    std::printf("[PASS] test_overflow_guard\n");
+
 }
 
 void test_single_gpu() {
@@ -287,7 +287,7 @@ void test_single_gpu() {
         CHECK(!plan_glimmer_multi_gpu_partition(3, layers, usable, fixed, 1, out, err),
               "single GPU insufficient VRAM must be refused");
     }
-    std::printf("[PASS] test_single_gpu\n");
+
 }
 
 void test_uniform_layers_balanced() {
@@ -310,7 +310,7 @@ void test_uniform_layers_balanced() {
     double bf = 0.0;
     CHECK(brute_force_minimax(8, layers, usable, fixed, 4, bf), "brute force feasible (uniform)");
     CHECK(std::fabs(bf - out.max_utilization) <= 1e-9, "brute force matches solver (uniform)");
-    std::printf("[PASS] test_uniform_layers_balanced\n");
+
 }
 
 void test_one_huge_layer() {
@@ -341,7 +341,7 @@ void test_one_huge_layer() {
               "huge layer bigger than every card must be refused");
         CHECK(has_substring(err, "no contiguous layer partition fits"), "huge-layer refusal error");
     }
-    std::printf("[PASS] test_one_huge_layer\n");
+
 }
 
 void test_small_card_tight_and_refusal() {
@@ -370,7 +370,7 @@ void test_small_card_tight_and_refusal() {
               "small card below one layer must be refused");
         CHECK(has_substring(err, "no contiguous layer partition fits"), "small-card refusal error");
     }
-    std::printf("[PASS] test_small_card_tight_and_refusal\n");
+
 }
 
 void test_n_gpus_equals_n_layers() {
@@ -388,7 +388,7 @@ void test_n_gpus_equals_n_layers() {
           "each device holds its own layer");
     CHECK(std::fabs(out.max_utilization - 0.3) <= 1e-9, "max util == largest layer / usable");
     check_partition_consistency(3, layers, usable, fixed, out, 1e-9);
-    std::printf("[PASS] test_n_gpus_equals_n_layers\n");
+
 }
 
 void test_fixed_bytes_tail_overhead() {
@@ -419,12 +419,187 @@ void test_fixed_bytes_tail_overhead() {
         CHECK(std::fabs(bf - 0.6) <= 1e-9, "brute force confirms tail-overhead optimum 0.6");
         check_partition_consistency(4, layers, usable, fixed, out, 1e-9);
     }
-    std::printf("[PASS] test_fixed_bytes_tail_overhead\n");
+
 }
 
 // Systematic sweep: many small deterministic cases, comparing the solver's
 // feasibility and minimax value against the brute-force oracle, plus full
 // partition-consistency checks on every successful solve.
+
+void test_distributed_paged_kv_layout() {
+    GlimmerPagedKvLayout layout;
+    std::string err;
+    const std::vector<int> owners = {0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 3};
+    const std::vector<uint8_t> global = {1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+    CHECK(build_glimmer_paged_kv_layout(owners, global, 4, layout, err),
+          "4-GPU contiguous ownership produces a distributed paged-KV layout");
+    CHECK(layout.n_gpus == 4 && layout.n_layers == 12 && layout.n_global_layers == 7,
+          "layout retains GPU/layer/global-layer counts");
+    CHECK(layout.global_layer_idx == std::vector<int>({0, -1, 1, 2, -1, 3, -1, 4, -1, 5, -1, 6}),
+          "global layer indices skip SWA layers without gaps");
+    CHECK(layout.global_owner == std::vector<int>({0, 0, 1, 2, 3, 3, 3}),
+          "global physical page rows are assigned to their layer owner");
+    const std::array<int, 4> expected_counts{{2, 1, 1, 3}};
+    CHECK(layout.local_global_count == expected_counts,
+          "per-device global layer counts match owner mapping");
+    CHECK(layout.max_local_global_count == 3,
+          "max per-device global layer count is computed");
+
+    const std::vector<int> unordered = {0, 1, 0, 2};
+    const std::vector<uint8_t> all_global = {1, 1, 1, 1};
+    CHECK(!build_glimmer_paged_kv_layout(unordered, all_global, 3, layout, err),
+          "non-contiguous/reordered layer ownership must be refused");
+    CHECK(has_substring(err, "monotonically ordered"),
+          "reordered owner refusal reports the violated invariant");
+    CHECK(layout.n_gpus == 0 && layout.global_owner.empty(),
+          "refused layout does not leak a partial owner map");
+
+    const std::vector<int> missing_gpu = {0, 0, 2, 2};
+    CHECK(!build_glimmer_paged_kv_layout(missing_gpu, all_global, 3, layout, err),
+          "a requested GPU with no owned layers must be refused");
+    CHECK(has_substring(err, "every active GPU"),
+          "empty GPU refusal reports the violated invariant");
+
+    const std::vector<int> bad_owner = {0, 4};
+    const std::vector<uint8_t> two_global = {1, 1};
+    CHECK(!build_glimmer_paged_kv_layout(bad_owner, two_global, 4, layout, err),
+          "out-of-range layer owner must be refused");
+}
+
+void test_four_v100_8x1m_real_gguf_budget() {
+    // Official Meta Muse-Glimmer-1.5-30B INT4-Q4_K GGUF:
+    // 15,686,273,440-byte target + 1,883,980,192-byte DFlash-2 file.
+    // Tensor shapes from the model GGUF card: H=6656, FFN=19968, V=202048,
+    // 52 layers, 32 Q heads / 2 KV heads, D=128; Q4_K blocks are 256 values / 144 bytes.
+    constexpr uint64_t q4k_block_bytes = 144;
+    constexpr uint64_t q4k_block_elems = 256;
+    constexpr uint64_t target_file_bytes = 15686273440ull;
+    constexpr uint64_t draft_file_bytes = 1883980192ull;
+    constexpr uint64_t vocab = 202048ull;
+    constexpr uint64_t hidden = 6656ull;
+    constexpr uint64_t ffn_dim = 19968ull;
+    constexpr uint64_t q_dim = 32ull * 128ull;
+    constexpr uint64_t kv_dim = 2ull * 128ull;
+    constexpr auto q4k_matrix_bytes = [](uint64_t rows, uint64_t cols) constexpr {
+        return (rows * cols / q4k_block_elems) * q4k_block_bytes;
+    };
+
+    const uint64_t ffn_per_layer =
+        3ull * q4k_matrix_bytes(hidden, ffn_dim);
+    const uint64_t attn_per_layer =
+        q4k_matrix_bytes(hidden, q_dim) +
+        2ull * q4k_matrix_bytes(hidden, kv_dim) +
+        q4k_matrix_bytes(hidden, q_dim) +
+        q4k_matrix_bytes(q_dim, hidden);
+    const uint64_t norm_per_layer = 6ull * hidden * sizeof(float);
+    const uint64_t non_ffn_per_layer = attn_per_layer + norm_per_layer;
+    const uint64_t output_weight_bytes = q4k_matrix_bytes(hidden, vocab);
+    const uint64_t embedding_host_bytes = q4k_matrix_bytes(hidden, vocab);
+    const uint64_t output_and_norm_bytes = output_weight_bytes + hidden * sizeof(float);
+    const uint64_t selector_raw_bytes = 2ull * q4k_matrix_bytes(vocab, 256ull);
+    const uint64_t selector_bf16_bytes = 2ull * vocab * 256ull * sizeof(uint16_t);
+
+    // Check that the GGUF's published file size accounts for the computed tensor payloads.
+    const uint64_t tensor_payload_upper_bound =
+        52ull * (ffn_per_layer + non_ffn_per_layer) +
+        output_and_norm_bytes + embedding_host_bytes;
+    CHECK(tensor_payload_upper_bound <= target_file_bytes,
+          "calculated target tensor payload must fit within the real GGUF file");
+    CHECK(target_file_bytes - tensor_payload_upper_bound < 16ull * kMiB,
+          "target GGUF tensor estimate must reconcile to file size within metadata/alignment");
+
+    CHECK(glimmer_batch_prefill_chunk(8) == 256, "8-slot batch prefill chunk is 256");
+    CHECK(glimmer_batch_prefill_chunk(16) == 64, "16-slot batch prefill chunk is 64");
+
+    GlimmerPlacementRequest req{};
+    req.n_gpus = 4;
+    req.requested_ctx = 1000000;
+    req.requested_parallel = 8;
+    req.host_ram_available_bytes = 128ull * kGiB;
+    req.host_pin_ceiling_bytes = 64ull * kGiB;
+    req.draft_policy = GlimmerDraftPolicy::On;
+    req.draft_bytes = draft_file_bytes - selector_raw_bytes;
+    req.selector_bytes = selector_bf16_bytes;
+    req.head_and_norms_bytes = output_and_norm_bytes;
+    req.output_weight_qtype = 12; // GGML_TYPE_Q4_K
+    req.arch_override = GlimmerArchClass::Volta;
+    for (int l = 0; l < kGlimmerLayers; ++l) {
+        req.layer_ffn_bytes[static_cast<size_t>(l)] = ffn_per_layer;
+        req.layer_non_ffn_bytes[static_cast<size_t>(l)] = non_ffn_per_layer;
+    }
+    for (int d = 0; d < 4; ++d) req.vram_bytes[d] = 32ull * kGiB;
+
+    const GlimmerPlacementPlan plan = plan_glimmer_placement(req);
+    std::fprintf(stderr,
+                 "[DIAG] 4-GPU placement: draft_device=%d n_gpus=%d valid=%d "
+                 "max_util=%.9Lf note=%s\n",
+                 plan.draft_device, plan.n_gpus, plan.multi_gpu_partition_valid ? 1 : 0,
+                 static_cast<long double>(plan.multi_gpu_partition.max_utilization),
+                 plan.note.c_str());
+    for (int d = 0; d < req.n_gpus; ++d) {
+        std::fprintf(stderr,
+                     "[DIAG] GPU%d usable=%llu boundary=[%d,%d) layer_bytes=%llu "
+                     "util=%.9f\n",
+                     d,
+                     static_cast<unsigned long long>(plan.usable_vram_bytes[d]),
+                     plan.multi_gpu_partition.boundaries[static_cast<size_t>(d)],
+                     plan.multi_gpu_partition.boundaries[static_cast<size_t>(d + 1)],
+                     static_cast<unsigned long long>(plan.multi_gpu_partition.layer_bytes[static_cast<size_t>(d)]),
+                     plan.multi_gpu_partition.utilization[static_cast<size_t>(d)]);
+    }
+    CHECK(plan.n_gpus == 4, "real-GGUF plan retains four V100 devices");
+    CHECK(plan.ctx == 1000000 && plan.parallel == 8, "real-GGUF plan retains 8x1m");
+    CHECK(plan.global_kv_format == GlimmerKvFormat::Q8_0,
+          "quality-first auto policy keeps global KV at Q8_0 for 8x1m");
+    CHECK(plan.global_kv_total_bytes == 56576000000ull,
+          "Q8_0 global KV matches estimate_global_kv_bytes");
+    CHECK(plan.swa_kv_format == GlimmerKvFormat::Fp16,
+          "C8 SWA remains FP16 on the available aggregate VRAM");
+    CHECK(plan.swa_ring_tokens == 2304, "8-slot batch uses a 2304-token SWA ring");
+    CHECK(plan.swa_kv_bytes == 736100352ull,
+          "SWA KV matches estimate_swa_kv_bytes for 2304-token ring");
+    CHECK(plan.kv_resident_layers == 13,
+          "all 13 global layers remain VRAM-resident");
+    CHECK(plan.global_kv_vram_bytes == plan.global_kv_total_bytes,
+          "all global KV bytes are budgeted in VRAM");
+    CHECK(plan.global_kv_ram_tier1_bytes == 0 && plan.global_kv_ssd_tier2_bytes == 0,
+          "8x1m does not require RAM or SSD KV tiers on 4x32-GiB V100");
+    CHECK(plan.multi_gpu_partition_valid, "real-GGUF four-GPU minimax placement fits");
+    CHECK(plan.draft_device == 3,
+          "equal V100s place DFlash-2 on the tail GPU to avoid duplicating the LM head");
+    CHECK(plan.draft_device >= 0 && plan.draft_device < 4,
+          "DFlash-2 is assigned to a concrete device with reserved headroom");
+    CHECK(plan.multi_gpu_partition.boundaries[0] == 0 &&
+          plan.multi_gpu_partition.boundaries[4] == kGlimmerLayers,
+          "real-GGUF minimax partition covers the complete layer range");
+    for (int d = 0; d < 4; ++d) {
+        CHECK(plan.multi_gpu_partition.boundaries[static_cast<size_t>(d)] <
+              plan.multi_gpu_partition.boundaries[static_cast<size_t>(d + 1)],
+              "each real-GGUF GPU receives a non-empty contiguous layer range");
+    }
+    for (int d = 0; d < 4; ++d) {
+        CHECK(plan.multi_gpu_partition.utilization[static_cast<size_t>(d)] <= 1.0,
+              "every real-GGUF stage fits within post-reserve V100 VRAM");
+    }
+
+    req.kv_override = GlimmerKvFormat::Q4_1;
+    const GlimmerPlacementPlan q4_plan = plan_glimmer_placement(req);
+    CHECK(q4_plan.global_kv_format == GlimmerKvFormat::Q4_1,
+          "aggressive Q4_1 remains available only through explicit override");
+    CHECK(q4_plan.multi_gpu_partition_valid,
+          "explicit Q4_1 override fits the four-card placement");
+
+    req.kv_override = GlimmerKvFormat::Fp16;
+    const GlimmerPlacementPlan fp16_plan = plan_glimmer_placement(req);
+    CHECK(fp16_plan.global_kv_total_bytes == 106496000000ull,
+          "FP16 override matches estimate_global_kv_bytes");
+    CHECK(!fp16_plan.multi_gpu_partition_valid,
+          "FP16 8x1m is refused because no four-card contiguous partition fits");
+
+}
+
+
+
 void test_minimax_vs_bruteforce_sweep() {
     Rng rng{0x243F6A8885A308D3ull};  // fixed seed -> reproducible
     const double tol = 1e-9;
@@ -461,24 +636,36 @@ void test_minimax_vs_bruteforce_sweep() {
     }
     CHECK(solved > 0, "sweep must exercise some feasible cases");
     CHECK(refused > 0, "sweep must exercise some refused cases");
-    std::printf("[PASS] test_minimax_vs_bruteforce_sweep (%d solved, %d refused)\n", solved, refused);
+
 }
 
 } // namespace
 
+void run_test(const char* name, void (*test_fn)()) {
+    const int failures_before = g_fails;
+    test_fn();
+    if (g_fails == failures_before) {
+        std::printf("[PASS] %s\n", name);
+    } else {
+        std::printf("[FAIL] %s (%d failure(s))\n", name, g_fails - failures_before);
+    }
+}
+
 int main() {
-    test_validation_n_layers();
-    test_validation_n_gpus();
-    test_refusal_no_vram();
-    test_refusal_fixed_ge_usable();
-    test_overflow_guard();
-    test_single_gpu();
-    test_uniform_layers_balanced();
-    test_one_huge_layer();
-    test_small_card_tight_and_refusal();
-    test_n_gpus_equals_n_layers();
-    test_fixed_bytes_tail_overhead();
-    test_minimax_vs_bruteforce_sweep();
+    run_test("test_validation_n_layers", test_validation_n_layers);
+    run_test("test_validation_n_gpus", test_validation_n_gpus);
+    run_test("test_refusal_no_vram", test_refusal_no_vram);
+    run_test("test_refusal_fixed_ge_usable", test_refusal_fixed_ge_usable);
+    run_test("test_overflow_guard", test_overflow_guard);
+    run_test("test_single_gpu", test_single_gpu);
+    run_test("test_uniform_layers_balanced", test_uniform_layers_balanced);
+    run_test("test_one_huge_layer", test_one_huge_layer);
+    run_test("test_small_card_tight_and_refusal", test_small_card_tight_and_refusal);
+    run_test("test_n_gpus_equals_n_layers", test_n_gpus_equals_n_layers);
+    run_test("test_fixed_bytes_tail_overhead", test_fixed_bytes_tail_overhead);
+    run_test("test_minimax_vs_bruteforce_sweep", test_minimax_vs_bruteforce_sweep);
+    run_test("test_distributed_paged_kv_layout", test_distributed_paged_kv_layout);
+    run_test("test_four_v100_8x1m_real_gguf_budget", test_four_v100_8x1m_real_gguf_budget);
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_multigpu_tests FAILED (%d failures)\n", g_fails);
         return 1;

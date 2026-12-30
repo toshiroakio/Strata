@@ -20,8 +20,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unordered_map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -30,7 +32,122 @@ namespace strata::glimmer {
 inline constexpr int64_t kKvPageTokens = 64;
 inline constexpr int64_t kKvGlobalLayers = 13;
 inline constexpr int64_t kKvSsdSlabTokens = 4096;
+
 inline constexpr size_t  kKvDirectAlignBytes = 16384; // 16 KiB O_DIRECT alignment
+
+// A small, host-only scope guard used by batch admission to release slot-owned
+// resources if a CUDA call throws while an admission is in flight.
+template <typename F>
+class GlimmerScopeExit {
+public:
+    explicit GlimmerScopeExit(F&& fn) noexcept(std::is_nothrow_move_constructible<F>::value)
+        : fn_(std::forward<F>(fn)) {}
+    GlimmerScopeExit(const GlimmerScopeExit&) = delete;
+    GlimmerScopeExit& operator=(const GlimmerScopeExit&) = delete;
+    GlimmerScopeExit(GlimmerScopeExit&& other) noexcept(std::is_nothrow_move_constructible<F>::value)
+        : fn_(std::move(other.fn_)), active_(other.active_) {
+        other.active_ = false;
+    }
+    ~GlimmerScopeExit() noexcept {
+        if (!active_) return;
+        try {
+            fn_();
+        } catch (...) {
+            // Cleanup guards must never replace the original admission exception.
+        }
+    }
+    void dismiss() noexcept { active_ = false; }
+
+private:
+    F fn_;
+    bool active_ = true;
+};
+
+template <typename F>
+auto make_glimmer_scope_exit(F&& fn) {
+    using Fn = typename std::decay<F>::type;
+    return GlimmerScopeExit<Fn>(Fn(std::forward<F>(fn)));
+}
+
+// Host-side copy of one slot's SWA ring. It is tagged with the source slot and
+// cache format so cancellation/finish/mode changes can retire the right image.
+struct BatchRadixSwaSnapshot {
+    std::vector<int32_t> prefix_tokens;
+    int ring_cap = 0;
+    int owner_slot = -1;
+    int swa_mode_id = -1;
+    size_t bytes = 0;
+    std::vector<std::vector<uint8_t>> k;
+    std::vector<std::vector<uint8_t>> v;
+
+    bool valid() const noexcept {
+        return !prefix_tokens.empty() && ring_cap > 0 && owner_slot >= 0;
+    }
+
+    size_t retained_capacity_bytes() const noexcept {
+        size_t total = prefix_tokens.capacity() * sizeof(int32_t);
+        auto add = [&total](size_t n) {
+            total = n > (std::numeric_limits<size_t>::max() - total)
+                        ? std::numeric_limits<size_t>::max()
+                        : total + n;
+        };
+        add(k.capacity() * sizeof(std::vector<uint8_t>));
+        add(v.capacity() * sizeof(std::vector<uint8_t>));
+        for (const auto& layer : k) add(layer.capacity());
+        for (const auto& layer : v) add(layer.capacity());
+        return total;
+    }
+
+    void clear() noexcept {
+        std::vector<int32_t>().swap(prefix_tokens);
+        for (auto& layer : k) std::vector<uint8_t>().swap(layer);
+        for (auto& layer : v) std::vector<uint8_t>().swap(layer);
+        std::vector<std::vector<uint8_t>>().swap(k);
+        std::vector<std::vector<uint8_t>>().swap(v);
+        ring_cap = 0;
+        owner_slot = -1;
+        swa_mode_id = -1;
+        bytes = 0;
+    }
+
+    bool clear_if_owned_by(int slot) noexcept {
+        if (owner_slot != slot) return false;
+        clear();
+        return true;
+    }
+};
+
+// Copy only [0, min(valid_rows, ring_cap)) from a physical SWA ring and zero
+// every invalid tail byte. For valid_rows >= ring_cap the whole ring is copied.
+inline bool copy_swa_ring_rows_zero_tail(uint8_t* dst, const uint8_t* src,
+                                         size_t ring_cap, size_t valid_rows,
+                                         size_t row_bytes) noexcept {
+    if (!dst || ring_cap == 0 || row_bytes == 0) return false;
+    if (ring_cap > std::numeric_limits<size_t>::max() / row_bytes) return false;
+    const size_t total_bytes = ring_cap * row_bytes;
+    const size_t copied_rows = std::min(ring_cap, valid_rows);
+    const size_t copied_bytes = copied_rows * row_bytes;
+    if (copied_bytes > 0 && !src) return false;
+    std::memset(dst, 0, total_bytes);
+    if (copied_bytes > 0) std::memcpy(dst, src, copied_bytes);
+    return true;
+}
+
+// Pick the last full-page checkpoint strictly before the prompt's final token.
+// At this position the complete SWA ring can be snapshotted and later restored,
+// so replay after the checkpoint has the exact causal history it needs.
+inline int64_t radix_swa_checkpoint_tokens(int64_t prompt_tokens,
+                                           int64_t page_tokens = kKvPageTokens) noexcept {
+    if (prompt_tokens <= 1 || page_tokens <= 0) return 0;
+    return ((prompt_tokens - 1) / page_tokens) * page_tokens;
+}
+
+inline bool radix_swa_checkpoint_compatible(int64_t saved_checkpoint_tokens,
+                                           int64_t prompt_tokens,
+                                           int64_t page_tokens = kKvPageTokens) noexcept {
+    return saved_checkpoint_tokens > 0 &&
+           saved_checkpoint_tokens <= radix_swa_checkpoint_tokens(prompt_tokens, page_tokens);
+}
 
 struct KvCowCopy {
     int32_t src = -1;
@@ -111,8 +228,11 @@ struct SharedKvPageCore {
     std::vector<int32_t> page_tables;     // [max_slots * max_pages_per_slot], -1 = unmapped
     std::vector<int64_t> active_pages;    // [max_slots]
 
-    // Radix prefix cache: hash(parent, tokens, image_digest) -> phys_page
+    // Radix prefix cache: hash(parent, tokens, image_digest) -> phys_page.
+    // Keep an exact token-page snapshot too: hash matches alone are not sufficient
+    // to authorize KV aliasing, even with a 64-bit chained hash.
     std::unordered_map<KvPageHashKey, int32_t, KvPageHashKeyHasher> radix_map;
+    std::unordered_map<KvPageHashKey, std::vector<int32_t>, KvPageHashKeyHasher> radix_tokens;
     std::vector<KvPageHashKey> phys_key;
     std::vector<uint8_t> phys_cached;     // 1 if pinned in radix_map with a cache refcount
 
@@ -125,8 +245,15 @@ struct SharedKvPageCore {
     uint64_t cow_page_copies = 0;
     uint64_t prefix_share_calls = 0;
     uint64_t prefix_shared_pages = 0;
-    uint64_t radix_hits = 0;
-    uint64_t radix_misses = 0;
+    uint64_t radix_matched_pages = 0;          // exact page matches found by lookup
+    uint64_t radix_chain_miss_requests = 0;    // lookup stopped at the first missing page
+    uint64_t radix_lookup_requests = 0;        // all eligible Radix-read admission requests
+    uint64_t radix_lookup_hit_requests = 0;    // requests whose SWA checkpoint was restored
+    uint64_t radix_checkpoint_miss_requests = 0; // no compatible saved SWA checkpoint
+    uint64_t radix_bound_pages = 0;            // pages actually retained for reuse
+    uint64_t radix_exact_mismatches = 0;       // hash matched, exact token page did not
+    uint64_t radix_published_pages = 0;        // all published pages, including publish-only
+    uint64_t radix_read_ready_published_pages = 0;       // pages with exact token snapshots for reads
     uint64_t evict_ops = 0;
     uint64_t evicted_pages = 0;
 
@@ -147,6 +274,7 @@ struct SharedKvPageCore {
         active_pages.assign(static_cast<size_t>(max_slots), 0);
 
         radix_map.clear();
+        radix_tokens.clear();
         phys_key.assign(static_cast<size_t>(total_pages), KvPageHashKey{});
         phys_cached.assign(static_cast<size_t>(total_pages), 0u);
 
@@ -158,8 +286,15 @@ struct SharedKvPageCore {
         cow_page_copies = 0;
         prefix_share_calls = 0;
         prefix_shared_pages = 0;
-        radix_hits = 0;
-        radix_misses = 0;
+        radix_matched_pages = 0;
+        radix_chain_miss_requests = 0;
+        radix_lookup_requests = 0;
+        radix_lookup_hit_requests = 0;
+        radix_checkpoint_miss_requests = 0;
+        radix_bound_pages = 0;
+        radix_exact_mismatches = 0;
+        radix_published_pages = 0;
+        radix_read_ready_published_pages = 0;
         evict_ops = 0;
         evicted_pages = 0;
     }
@@ -373,7 +508,8 @@ struct SharedKvPageCore {
     // Publish full, immutable logical pages of `slot` into the Radix prefix cache.
     // `image_digests` (optional, size >= n_full_pages) isolates multimodal prefixes by image digest.
     int64_t publish_radix_prefix(int slot, const int32_t* tokens, int64_t n_tokens,
-                                 const uint64_t* page_image_digests = nullptr) {
+                                 const uint64_t* page_image_digests = nullptr,
+                                 bool retain_exact_tokens = false) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
         const int64_t n_full = n_tokens / page_size;
         const int32_t* pt = slot_pt(slot);
@@ -381,21 +517,49 @@ struct SharedKvPageCore {
         uint64_t parent_h = 0;
         for (int64_t p = 0; p < n_full; ++p) {
             const int32_t phys = pt[p];
-            if (phys < 0) break;
+            if (phys < 0 || static_cast<size_t>(phys) >= refcount.size()) break;
             const uint64_t img_d = page_image_digests ? page_image_digests[p] : 0ull;
             const uint64_t tok_h = fnv1a_hash_tokens(tokens + p * page_size, page_size);
             const KvPageHashKey key{parent_h, tok_h, img_d};
-            if (radix_map.find(key) == radix_map.end()) {
-                if (!phys_cached[static_cast<size_t>(phys)]) {
-                    radix_map.emplace(key, phys);
-                    phys_key[static_cast<size_t>(phys)] = key;
-                    phys_cached[static_cast<size_t>(phys)] = 1u;
-                    ++refcount[static_cast<size_t>(phys)]; // cache pin reference
-                    ++inserted;
+            if (radix_map.find(key) == radix_map.end() && !phys_cached[static_cast<size_t>(phys)]) {
+                if (retain_exact_tokens) {
+                    // Publish the exact token page alongside its hash. If either
+                    // map allocation fails, roll back the other map before propagating.
+                    std::vector<int32_t> exact_page(tokens + p * page_size,
+                                                    tokens + (p + 1) * page_size);
+                    auto token_it = radix_tokens.emplace(key, std::move(exact_page));
+                    if (token_it.second) {
+                        try {
+                            const auto page_it = radix_map.emplace(key, phys);
+                            if (page_it.second) {
+                                phys_key[static_cast<size_t>(phys)] = key;
+                                phys_cached[static_cast<size_t>(phys)] = 1u;
+                                ++refcount[static_cast<size_t>(phys)]; // cache pin reference
+                                ++inserted;
+                            } else {
+                                radix_tokens.erase(token_it.first);
+                            }
+                        } catch (...) {
+                            radix_tokens.erase(token_it.first);
+                            throw;
+                        }
+                    }
+                } else {
+                    // Preserve historical publish-only behavior and host-memory
+                    // footprint when exact Radix reads are not opted in.
+                    const auto page_it = radix_map.emplace(key, phys);
+                    if (page_it.second) {
+                        phys_key[static_cast<size_t>(phys)] = key;
+                        phys_cached[static_cast<size_t>(phys)] = 1u;
+                        ++refcount[static_cast<size_t>(phys)];
+                        ++inserted;
+                    }
                 }
             }
             parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
         }
+        radix_published_pages += static_cast<uint64_t>(inserted);
+        if (retain_exact_tokens) radix_read_ready_published_pages += static_cast<uint64_t>(inserted);
         return inserted;
     }
 
@@ -403,9 +567,12 @@ struct SharedKvPageCore {
     // Returns number of matched full pages (caller advances pos0 by matched_pages * page_size).
     int64_t match_and_bind_radix_prefix(int slot, const int32_t* tokens, int64_t n_tokens,
                                         const uint64_t* page_image_digests = nullptr,
-                                        uint64_t defer_fence = 0) {
+                                        uint64_t defer_fence = 0,
+                                        int64_t max_match_pages = -1) {
         if (slot < 0 || slot >= max_slots || !tokens || n_tokens < page_size) return 0;
-        const int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
+        int64_t n_full = std::min<int64_t>(n_tokens / page_size, max_pages_per_slot);
+        if (max_match_pages >= 0) n_full = std::min(n_full, max_match_pages);
+        if (n_full <= 0) return 0;
         std::vector<int32_t> matched;
         matched.reserve(static_cast<size_t>(n_full));
         uint64_t parent_h = 0;
@@ -413,13 +580,30 @@ struct SharedKvPageCore {
             const uint64_t img_d = page_image_digests ? page_image_digests[p] : 0ull;
             const uint64_t tok_h = fnv1a_hash_tokens(tokens + p * page_size, page_size);
             const KvPageHashKey key{parent_h, tok_h, img_d};
-            auto it = radix_map.find(key);
-            if (it == radix_map.end()) {
-                ++radix_misses;
+            const auto page_it = radix_map.find(key);
+            if (page_it == radix_map.end()) {
+                ++radix_chain_miss_requests;
                 break;
             }
-            matched.push_back(it->second);
-            ++radix_hits;
+            const auto token_it = radix_tokens.find(key);
+            if (token_it == radix_tokens.end() ||
+                static_cast<int64_t>(token_it->second.size()) != page_size ||
+                !std::equal(token_it->second.begin(), token_it->second.end(),
+                            tokens + p * page_size)) {
+                // Fail closed on missing/colliding token snapshots. Never bind a
+                // page on hash equality alone.
+                ++radix_exact_mismatches;
+                ++radix_chain_miss_requests;
+                break;
+            }
+            const int32_t phys = page_it->second;
+            if (phys < 0 || static_cast<size_t>(phys) >= refcount.size() ||
+                refcount[static_cast<size_t>(phys)] == 0u) {
+                ++radix_chain_miss_requests;
+                break;
+            }
+            matched.push_back(phys);
+            ++radix_matched_pages;
             parent_h = mix_image_digest(parent_h ^ tok_h, img_d);
         }
         if (matched.empty()) return 0;
@@ -433,15 +617,18 @@ struct SharedKvPageCore {
         return static_cast<int64_t>(matched.size());
     }
 
-    // Evict unreferenced Radix cache entries (refcount == 1, owned only by cache) until `need_pages` free.
-    int64_t evict_idle_cached(int64_t need_pages, uint64_t defer_fence = 0) {
-        if (need_pages <= 0) return 0;
+    // Evict unreferenced Radix cache entries (refcount == 1, owned only by cache)
+    // until at least `min_free_pages` are available on free_list. This is a target
+    // free-page count, not the number of cache entries to evict.
+    int64_t evict_idle_cached(int64_t min_free_pages, uint64_t defer_fence = 0) {
+        if (min_free_pages <= 0) return 0;
         int64_t freed = 0;
-        for (auto it = radix_map.begin(); it != radix_map.end() && free_pages() < need_pages;) {
+        for (auto it = radix_map.begin(); it != radix_map.end() && free_pages() < min_free_pages;) {
             const int32_t phys = it->second;
             if (phys >= 0 && static_cast<size_t>(phys) < refcount.size() &&
                 refcount[static_cast<size_t>(phys)] == 1u) {
                 phys_cached[static_cast<size_t>(phys)] = 0u;
+                radix_tokens.erase(it->first);
                 it = radix_map.erase(it);
                 drop_phys_ref(phys, defer_fence);
                 ++freed;
@@ -508,6 +695,27 @@ struct SharedKvPageCore {
         return best ? best->slot : -1;
     }
 };
+
+// Fail-closed host cleanup shared by the batch-admission exception guard and its
+// unit test. The caller synchronizes GPU streams first and supplies a deferred
+// fence only when stream completion could not be established.
+template <typename SlotState>
+void cleanup_failed_batch_slot_refs(SharedKvPageCore& pool, int slot,
+                                    SlotState& st, uint64_t defer_fence = 0) noexcept {
+    try {
+        pool.release_from(slot, 0, defer_fence);
+        pool.evict_idle_cached(pool.total_pages, defer_fence);
+    } catch (...) {
+        // Preserve the original admission failure; the engine keeps any deferred
+        // refs quarantined if stream synchronization did not succeed.
+    }
+    st.active = false;
+    st.all_tokens.clear();
+    st.pen_hist.clear();
+    st.swa_oldest = 0;
+    st.pos = 0;
+    st.generated = 0;
+}
 
 // --- 3-Tier Global KV Tracker (Tier 0 VRAM -> Tier 1 RAM -> Tier 2 16 KiB-aligned NVMe SSD slabs) ---
 enum class KvTier : uint8_t {

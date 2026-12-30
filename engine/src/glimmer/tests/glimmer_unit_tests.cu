@@ -35,6 +35,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -50,6 +51,19 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+
+namespace stage_pipeline_test_kernels {
+
+__global__ void seed(uint32_t* value, uint32_t seed_value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *value = seed_value;
+}
+
+__global__ void increment(uint32_t* value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *value += 1u;
+}
+
+} // namespace stage_pipeline_test_kernels
+
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -3241,7 +3255,7 @@ static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
         for (int i = 0; i < 128; ++i) toks[i] = i + 1;
         const uint64_t imgA[2] = {0x1111ULL, 0ULL};
         const uint64_t imgB[2] = {0x2222ULL, 0ULL};
-        CHECK_EQ(pool.publish_radix_prefix(0, toks.data(), 128, imgA), 2, "publish_radix_prefix failed");
+        CHECK_EQ(pool.publish_radix_prefix(0, toks.data(), 128, imgA, true), 2, "publish_radix_prefix failed");
         CHECK_EQ(pool.match_and_bind_radix_prefix(2, toks.data(), 128, imgB), 0,
                  "Different image digest must NEVER alias cached prefix");
         CHECK_EQ(pool.match_and_bind_radix_prefix(2, toks.data(), 128, imgA), 2,
@@ -4421,6 +4435,259 @@ static void test_kvq_tc_split_s1_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_kvq_tc_split_s1_parity (Q5_0/Q4_0 linear+pow2+compact SWA rings)\n");
 }
 
+static void test_stage_pipeline_p2p_event_order() {
+    int device_count = 0;
+    GLIMMER_CUDA_CHECK(cudaGetDeviceCount(&device_count));
+    if (device_count < 4) {
+        std::printf("[SKIP] test_stage_pipeline_p2p_event_order (requires 4 visible CUDA devices)\n");
+        return;
+    }
+    for (int src = 0; src < 4; ++src) {
+        for (int dst = 0; dst < 4; ++dst) {
+            if (src == dst) continue;
+            int can_peer = 0;
+            GLIMMER_CUDA_CHECK(cudaDeviceCanAccessPeer(&can_peer, src, dst));
+            if (!can_peer) {
+                std::printf("[SKIP] test_stage_pipeline_p2p_event_order (no P2P access %d -> %d)\n",
+                            src, dst);
+                return;
+            }
+        }
+    }
+
+    struct DeviceState {
+        DeviceBuf<uint32_t> payload;
+        cudaStream_t stream = nullptr;
+    };
+    std::array<DeviceState, 4> devices{};
+    std::array<cudaEvent_t, 3> stage_ready{};
+    std::array<cudaEvent_t, 3> copy_done{};
+    struct Cleanup {
+        std::array<DeviceState, 4>& devices;
+        std::array<cudaEvent_t, 3>& stage_ready;
+        std::array<cudaEvent_t, 3>& copy_done;
+        ~Cleanup() {
+            for (int d = 0; d < 4; ++d) {
+                (void)cudaSetDevice(d);
+                if (devices[static_cast<size_t>(d)].stream) {
+                    (void)cudaStreamSynchronize(devices[static_cast<size_t>(d)].stream);
+                }
+                if (d < 3 && stage_ready[static_cast<size_t>(d)]) {
+                    (void)cudaEventDestroy(stage_ready[static_cast<size_t>(d)]);
+                }
+                if (d > 0 && copy_done[static_cast<size_t>(d - 1)]) {
+                    (void)cudaEventDestroy(copy_done[static_cast<size_t>(d - 1)]);
+                }
+                devices[static_cast<size_t>(d)].payload.reset();
+                if (devices[static_cast<size_t>(d)].stream) {
+                    (void)cudaStreamDestroy(devices[static_cast<size_t>(d)].stream);
+                }
+            }
+        }
+    } cleanup{devices, stage_ready, copy_done};
+
+    // Mirror the production handoff: source-ready event on the source GPU,
+    // copy-complete event on the destination GPU, and source wait before reuse.
+    for (int d = 0; d < 4; ++d) {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+        devices[static_cast<size_t>(d)].payload = DeviceBuf<uint32_t>(1);
+        GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(
+            &devices[static_cast<size_t>(d)].stream, cudaStreamNonBlocking));
+        if (d < 3) {
+            GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(
+                &stage_ready[static_cast<size_t>(d)], cudaEventDisableTiming));
+        }
+        if (d > 0) {
+            GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(
+                &copy_done[static_cast<size_t>(d - 1)], cudaEventDisableTiming));
+        }
+    }
+    for (int src = 0; src < 4; ++src) {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(src));
+        for (int dst = 0; dst < 4; ++dst) {
+            if (src == dst) continue;
+            const cudaError_t e = cudaDeviceEnablePeerAccess(dst, 0);
+            if (e == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
+            else GLIMMER_CUDA_CHECK(e);
+        }
+    }
+
+    constexpr int kMicrobatches = 8;
+    for (int mb = 0; mb < kMicrobatches; ++mb) {
+        // Reuse fences: each source stream waits until its previous downstream
+        // P2P read has completed before the source payload is overwritten.
+        for (int src = 0; src < 3; ++src) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(src));
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(
+                devices[static_cast<size_t>(src)].stream,
+                copy_done[static_cast<size_t>(src)], 0));
+        }
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        auto s0 = devices[0].stream;
+        stage_pipeline_test_kernels::seed<<<1, 1, 0, s0>>>(devices[0].payload.ptr,
+                                                   static_cast<uint32_t>(mb + 1));
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s0>>>(devices[0].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[0], s0));
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        auto s1 = devices[1].stream;
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(s1, stage_ready[0], 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
+            devices[1].payload.ptr, 1, devices[0].payload.ptr, 0,
+            sizeof(uint32_t), s1));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[0], s1));
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s1>>>(devices[1].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[1], s1));
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(2));
+        auto s2 = devices[2].stream;
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(s2, stage_ready[1], 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
+            devices[2].payload.ptr, 2, devices[1].payload.ptr, 1,
+            sizeof(uint32_t), s2));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[1], s2));
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s2>>>(devices[2].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaEventRecord(stage_ready[2], s2));
+
+        GLIMMER_CUDA_CHECK(cudaSetDevice(3));
+        auto s3 = devices[3].stream;
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(s3, stage_ready[2], 0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyPeerAsync(
+            devices[3].payload.ptr, 3, devices[2].payload.ptr, 2,
+            sizeof(uint32_t), s3));
+        GLIMMER_CUDA_CHECK(cudaEventRecord(copy_done[2], s3));
+        stage_pipeline_test_kernels::increment<<<1, 1, 0, s3>>>(devices[3].payload.ptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+    }
+
+    GLIMMER_CUDA_CHECK(cudaSetDevice(3));
+    uint32_t got = 0;
+    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+        &got, devices[3].payload.ptr, sizeof(got),
+        cudaMemcpyDeviceToHost, devices[3].stream));
+    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(devices[3].stream));
+    CHECK_EQ(got, static_cast<uint32_t>(kMicrobatches + 4),
+             "four-stage P2P pipeline lost or reordered a microbatch");
+    std::printf("[PASS] test_stage_pipeline_p2p_event_order (4 GPUs, 8 microbatches, source reuse fences)\n");
+}
+
+static void test_volta_paged_splitk_parity(const cudaDeviceProp& prop) {
+    if (prop.major != 7) {
+        std::printf("[SKIP] test_volta_paged_splitk_parity (requires sm_70/75, got sm_%d%d)\n",
+                    prop.major, prop.minor);
+        return;
+    }
+    constexpr int B = 8, n_head = 32, n_kv = 2, head_dim = 128;
+    constexpr int page_size = 64, max_pages = 4, physical_rows = B * max_pages * page_size;
+    constexpr int splits = 32;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    SplitMix64 rng(0x70B47C0ULL);
+    std::vector<int32_t> h_sids = {0, 1, 2, 3, 4, 5, -1, -1};
+    std::vector<int32_t> h_spos = {31, 63, 75, 10, 90, 48, -1, -1};
+    std::vector<int32_t> h_pt(B * max_pages);
+    for (int s = 0; s < B; ++s) {
+        for (int p = 0; p < max_pages; ++p) h_pt[s * max_pages + p] = s * max_pages + p;
+    }
+    DeviceBuf<int32_t> d_sids(B), d_spos(B), d_pt(B * max_pages);
+    d_sids.upload(h_sids); d_spos.upload(h_spos); d_pt.upload(h_pt);
+
+    const size_t q_count = static_cast<size_t>(B) * n_head * head_dim;
+    std::vector<float> h_q(q_count), h_gate(q_count);
+    for (float& x : h_q) x = rng.uniform(-0.6f, 0.6f);
+    for (float& x : h_gate) x = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_q(q_count), d_gate(q_count), d_ref(q_count), d_got(q_count);
+    d_q.upload(h_q); d_gate.upload(h_gate);
+
+    const size_t kv_elems = static_cast<size_t>(physical_rows) * n_kv * head_dim;
+    std::vector<float> h_k(kv_elems), h_v(kv_elems);
+    for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : h_v) x = rng.uniform(-0.5f, 0.5f);
+
+    for (kern::KvCacheFmt fmt : {kern::KvCacheFmt::Fp16, kern::KvCacheFmt::Q8_0}) {
+        const size_t stride = (fmt == kern::KvCacheFmt::Fp16)
+            ? static_cast<size_t>(n_kv * head_dim * sizeof(__half))
+            : static_cast<size_t>(kern::kv8_stride(n_kv, head_dim));
+        std::vector<uint8_t> h_ck(static_cast<size_t>(physical_rows) * stride, 0);
+        std::vector<uint8_t> h_cv(static_cast<size_t>(physical_rows) * stride, 0);
+        if (fmt == kern::KvCacheFmt::Fp16) {
+            for (size_t i = 0; i < kv_elems; ++i) {
+                const __half hk = __float2half_rn(h_k[i]), hv = __float2half_rn(h_v[i]);
+                std::memcpy(h_ck.data() + i * sizeof(__half), &hk, sizeof(__half));
+                std::memcpy(h_cv.data() + i * sizeof(__half), &hv, sizeof(__half));
+            }
+        } else {
+            const size_t row_values = static_cast<size_t>(n_kv * head_dim);
+            for (int row = 0; row < physical_rows; ++row) {
+                for (int group = 0; group < static_cast<int>(row_values / 32); ++group) {
+                    float max_k = 0.0f, max_v = 0.0f;
+                    const size_t base = static_cast<size_t>(row) * row_values + static_cast<size_t>(group) * 32;
+                    for (int j = 0; j < 32; ++j) {
+                        max_k = std::max(max_k, std::fabs(h_k[base + j]));
+                        max_v = std::max(max_v, std::fabs(h_v[base + j]));
+                    }
+                    const __half hk_scale = __float2half_rn(max_k / 127.0f);
+                    const __half hv_scale = __float2half_rn(max_v / 127.0f);
+                    const float sk = __half2float(hk_scale), sv = __half2float(hv_scale);
+                    const size_t row_off = static_cast<size_t>(row) * stride;
+                    std::memcpy(h_ck.data() + row_off + row_values + static_cast<size_t>(group) * 2,
+                                &hk_scale, sizeof(__half));
+                    std::memcpy(h_cv.data() + row_off + row_values + static_cast<size_t>(group) * 2,
+                                &hv_scale, sizeof(__half));
+                    for (int j = 0; j < 32; ++j) {
+                        const float qk = (sk > 0.0f) ? std::round(h_k[base + j] / sk) : 0.0f;
+                        const float qv = (sv > 0.0f) ? std::round(h_v[base + j] / sv) : 0.0f;
+                        h_ck[row_off + static_cast<size_t>(group) * 32 + j] =
+                            static_cast<uint8_t>(static_cast<int8_t>(std::clamp(qk, -127.0f, 127.0f)));
+                        h_cv[row_off + static_cast<size_t>(group) * 32 + j] =
+                            static_cast<uint8_t>(static_cast<int8_t>(std::clamp(qv, -127.0f, 127.0f)));
+                    }
+                }
+            }
+        }
+        DeviceBuf<uint8_t> d_ck(h_ck.size()), d_cv(h_cv.size());
+        d_ck.upload(h_ck); d_cv.upload(h_cv);
+        const size_t n_ml = static_cast<size_t>(B) * n_head * splits;
+        DeviceBuf<float> d_po(n_ml * head_dim), d_pm(n_ml), d_pl(n_ml);
+        for (bool is_swa : {false, true}) {
+            const int sw_win = is_swa ? 64 : 0;
+            const int swa_cap = is_swa ? 128 : 0;
+            d_ref.poison_nan(); d_got.poison_nan();
+            kern::launch_gqa_paged_batched_decode(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_ref.ptr,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, false, nullptr);
+            const bool launched = kern::launch_gqa_paged_batched_decode_volta_splitk(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_got.ptr,
+                d_po.ptr, d_pm.ptr, d_pl.ptr, n_ml * head_dim, n_ml,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, nullptr);
+            CHECK_TRUE(launched, "Volta paged Split-K launch rejected");
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto ref = d_ref.download();
+            const auto got = d_got.download();
+            double max_diff = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHECK_TRUE(std::isfinite(got[i]), "Volta paged Split-K produced non-finite output");
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(ref[i]) - got[i]));
+            }
+            CHECK_TRUE(max_diff <= (fmt == kern::KvCacheFmt::Fp16 ? 2e-4 : 8e-4),
+                       "Volta paged Split-K parity diff=" + std::to_string(max_diff));
+            for (int b = 6; b < B; ++b) {
+                const size_t off = static_cast<size_t>(b) * n_head * head_dim;
+                for (size_t i = 0; i < static_cast<size_t>(n_head) * head_dim; ++i) {
+                    CHECK_TRUE(got[off + i] == 0.0f, "inactive slot output must be zero");
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_volta_paged_splitk_parity (sm_70, FP16/Q8_0, global/SWA, empty splits, gate)\n");
+}
+
 static void test_batch_sync_consolidate_parity() {
     constexpr int B = 4, vocab = 256;
     SplitMix64 rng(0xba7c511cULL);
@@ -4945,7 +5212,8 @@ int main(int argc, char** argv) {
     try {
         int dev_count = 0;
         const cudaError_t err = cudaGetDeviceCount(&dev_count);
-        if (err == cudaErrorNoDevice || (err == cudaSuccess && dev_count <= 0)) {
+        if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver ||
+            (err == cudaSuccess && dev_count <= 0)) {
             std::fprintf(stderr, "SKIP: glimmer_unit_tests requires a CUDA GPU\n");
             return 77;
         }
@@ -4985,6 +5253,8 @@ int main(int argc, char** argv) {
         run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
+        run_if("test_volta_paged_splitk_parity", [&]() { test_volta_paged_splitk_parity(prop); });
+        run_if("test_stage_pipeline_p2p_event_order", [&]() { test_stage_pipeline_p2p_event_order(); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
 
