@@ -296,6 +296,7 @@ struct GlimmerRuntimeFlags {
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool batch_radix_read = false;         // GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ
     bool volta_paged_splitk = false;       // GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK
+    bool paged_prefill70 = false;          // GLIMMER_EXPERIMENTAL_PAGED_PREFILL70
     bool stage_pipeline = false;           // GLIMMER_EXPERIMENTAL_STAGE_PIPELINE
     bool stage_graphs = false;              // GLIMMER_EXPERIMENTAL_STAGE_GRAPHS
     // Experimental continuous-batch prefill throughput knobs (default OFF; solo path never affected).
@@ -458,6 +459,7 @@ struct GlimmerRuntimeFlags {
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         f.batch_radix_read = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ"), false);
         f.volta_paged_splitk = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK"), false);
+        f.paged_prefill70 = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_PAGED_PREFILL70"), false);
         f.stage_pipeline = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_PIPELINE"), false);
         f.stage_graphs = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_GRAPHS"), false);
         // 0 = off. Bool words and other non-numeric inputs fall back to off (never atoi-to-zero);

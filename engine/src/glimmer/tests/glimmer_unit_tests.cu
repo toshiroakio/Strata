@@ -4802,6 +4802,148 @@ static void test_volta_paged_splitk_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_volta_paged_splitk_parity (sm_70, FP16/Q8_0, global/SWA, empty splits, gate)\n");
 }
 
+// Boundary parity for the opt-in paged WMMA prefill kernel (k_paged_prefill_attention70)
+// against the scalar production kernel (k_gqa16_paged_batched_decode):
+//   - page boundaries: positions 63/64/65, 127/128, 191/192 with page_size 64,
+//   - page-table holes (slot 0, pages 2 and 6): masked keys must match the scalar skip,
+//   - SWA cap: non-power-of-two ring (cap 96) that wraps (positions 139/192/300) and a
+//     not-yet-filled ring (position 10, C < cap),
+//   - inactive rows (slot<0/pos<0): exact zeros, and the fused attn_gate sigmoid,
+//   - the KV cache must be untouched (read-only kernel).
+// The WMMA path rounds Q and the dequantized K/V to fp16 for the tensor cores (the solo
+// prefill70 kernel does the same), while the scalar reference stays fp32, so the bound is
+// looser than the Split-K parity test's; structural errors (wrong page, wrong ring slot,
+// missing mask) show up as O(0.1) diffs.
+static void test_paged_prefill70_parity(const cudaDeviceProp& prop) {
+    if (prop.major != 7 || prop.minor != 0) {
+        std::printf("[SKIP] test_paged_prefill70_parity (requires sm_70, got sm_%d%d)\n",
+                    prop.major, prop.minor);
+        return;
+    }
+    constexpr int B = 16, n_head = 32, n_kv = 2, head_dim = 128;
+    constexpr int page_size = 64, max_pages = 8;
+    constexpr int physical_rows = 16 * page_size;    // page-table entries point at pages 0..15
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    SplitMix64 rng(0x9A6E7007ULL);
+    // Two 8-row blocks, one slot each (the chunk-path invariant); rows 6-7 inactive.
+    std::vector<int32_t> h_sids = {0, 0, 0, 0, 0, 0, -1, -1,
+                                   1, 1, 1, 1, 1, 1, 1, 1};
+    std::vector<int32_t> h_spos = {63, 64, 65, 127, 128, 200, -1, -1,
+                                   10, 75, 139, 191, 192, 300, 45, 88};
+    std::vector<int32_t> h_pt(B * max_pages);
+    for (int s = 0; s < B; ++s) {
+        for (int p = 0; p < max_pages; ++p) h_pt[s * max_pages + p] = s * max_pages + p;
+    }
+    h_pt[0 * max_pages + 2] = -1;                    // slot 0, page 2 (positions 128..191): hole
+    h_pt[0 * max_pages + 6] = -1;                    // slot 0, page 6 (positions 384..447): hole
+    DeviceBuf<int32_t> d_sids(B), d_spos(B), d_pt(B * max_pages);
+    d_sids.upload(h_sids); d_spos.upload(h_spos); d_pt.upload(h_pt);
+
+    const size_t q_count = static_cast<size_t>(B) * n_head * head_dim;
+    std::vector<float> h_q(q_count), h_gate(q_count);
+    for (float& x : h_q) x = rng.uniform(-0.6f, 0.6f);
+    for (float& x : h_gate) x = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_q(q_count), d_gate(q_count), d_ref(q_count), d_got(q_count);
+    d_q.upload(h_q); d_gate.upload(h_gate);
+
+    const size_t kv_elems = static_cast<size_t>(physical_rows) * n_kv * head_dim;
+    std::vector<float> h_k(kv_elems), h_v(kv_elems);
+    for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : h_v) x = rng.uniform(-0.5f, 0.5f);
+
+    // The >48 KiB dynamic shared memory needs the same attribute the engine sets at init.
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(kern::k_paged_prefill_attention70<true, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, kern::paged_prefill70::kSmemBytes));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(kern::k_paged_prefill_attention70<true, false>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, kern::paged_prefill70::kSmemBytes));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(kern::k_paged_prefill_attention70<false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, kern::paged_prefill70::kSmemBytes));
+    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(kern::k_paged_prefill_attention70<false, false>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, kern::paged_prefill70::kSmemBytes));
+
+    for (kern::KvCacheFmt fmt : {kern::KvCacheFmt::Fp16, kern::KvCacheFmt::Q8_0}) {
+        const size_t stride = (fmt == kern::KvCacheFmt::Fp16)
+            ? static_cast<size_t>(n_kv * head_dim * sizeof(__half))
+            : static_cast<size_t>(kern::kv8_stride(n_kv, head_dim));
+        std::vector<uint8_t> h_ck(static_cast<size_t>(physical_rows) * stride, 0);
+        std::vector<uint8_t> h_cv(static_cast<size_t>(physical_rows) * stride, 0);
+        if (fmt == kern::KvCacheFmt::Fp16) {
+            for (size_t i = 0; i < kv_elems; ++i) {
+                const __half hk = __float2half_rn(h_k[i]), hv = __float2half_rn(h_v[i]);
+                std::memcpy(h_ck.data() + i * sizeof(__half), &hk, sizeof(__half));
+                std::memcpy(h_cv.data() + i * sizeof(__half), &hv, sizeof(__half));
+            }
+        } else {
+            const size_t row_values = static_cast<size_t>(n_kv * head_dim);
+            for (int row = 0; row < physical_rows; ++row) {
+                for (int group = 0; group < static_cast<int>(row_values / 32); ++group) {
+                    float max_k = 0.0f, max_v = 0.0f;
+                    const size_t base = static_cast<size_t>(row) * row_values + static_cast<size_t>(group) * 32;
+                    for (int j = 0; j < 32; ++j) {
+                        max_k = std::max(max_k, std::fabs(h_k[base + j]));
+                        max_v = std::max(max_v, std::fabs(h_v[base + j]));
+                    }
+                    const __half hk_scale = __float2half_rn(max_k / 127.0f);
+                    const __half hv_scale = __float2half_rn(max_v / 127.0f);
+                    const float sk = __half2float(hk_scale), sv = __half2float(hv_scale);
+                    const size_t row_off = static_cast<size_t>(row) * stride;
+                    std::memcpy(h_ck.data() + row_off + row_values + static_cast<size_t>(group) * 2,
+                                &hk_scale, sizeof(__half));
+                    std::memcpy(h_cv.data() + row_off + row_values + static_cast<size_t>(group) * 2,
+                                &hv_scale, sizeof(__half));
+                    for (int j = 0; j < 32; ++j) {
+                        const float qk = (sk > 0.0f) ? std::round(h_k[base + j] / sk) : 0.0f;
+                        const float qv = (sv > 0.0f) ? std::round(h_v[base + j] / sv) : 0.0f;
+                        h_ck[row_off + static_cast<size_t>(group) * 32 + j] =
+                            static_cast<uint8_t>(static_cast<int8_t>(std::clamp(qk, -127.0f, 127.0f)));
+                        h_cv[row_off + static_cast<size_t>(group) * 32 + j] =
+                            static_cast<uint8_t>(static_cast<int8_t>(std::clamp(qv, -127.0f, 127.0f)));
+                    }
+                }
+            }
+        }
+        DeviceBuf<uint8_t> d_ck(h_ck.size()), d_cv(h_cv.size());
+        d_ck.upload(h_ck); d_cv.upload(h_cv);
+        for (bool is_swa : {false, true}) {
+            const int sw_win = is_swa ? 64 : 0;
+            const int swa_cap = is_swa ? 96 : 0;     // 96: not a power of two -> modulo ring path
+            d_ref.poison_nan(); d_got.poison_nan();
+            kern::launch_gqa_paged_batched_decode(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_ref.ptr,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, false, nullptr);
+            const bool launched = kern::launch_gqa_paged_prefill70(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_got.ptr,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, nullptr);
+            CHECK_TRUE(launched, "paged prefill70 launch rejected");
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto ref = d_ref.download();
+            const auto got = d_got.download();
+            double max_diff = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHECK_TRUE(std::isfinite(got[i]), "paged prefill70 produced non-finite output");
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(ref[i]) - got[i]));
+            }
+            CHECK_TRUE(max_diff <= (fmt == kern::KvCacheFmt::Fp16 ? 5e-3 : 2e-2),
+                       "paged prefill70 parity diff=" + std::to_string(max_diff));
+            for (int b = 6; b < 8; ++b) {
+                const size_t off = static_cast<size_t>(b) * n_head * head_dim;
+                for (size_t i = 0; i < static_cast<size_t>(n_head) * head_dim; ++i) {
+                    CHECK_TRUE(got[off + i] == 0.0f, "inactive slot output must be zero");
+                }
+            }
+        }
+        // Read-only contract: the KV cache bytes must be identical after both runs.
+        std::vector<uint8_t> back_ck(h_ck.size()), back_cv(h_cv.size());
+        GLIMMER_CUDA_CHECK(cudaMemcpy(back_ck.data(), d_ck.ptr, h_ck.size(), cudaMemcpyDeviceToHost));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(back_cv.data(), d_cv.ptr, h_cv.size(), cudaMemcpyDeviceToHost));
+        CHECK_TRUE(back_ck == h_ck && back_cv == h_cv, "paged prefill70 corrupted the KV cache");
+    }
+    std::printf("[PASS] test_paged_prefill70_parity (sm_70, FP16/Q8_0, global holes/SWA ring 96, page edges, C<cap, gate, KV read-only)\n");
+}
+
 static void test_batch_sync_consolidate_parity() {
     constexpr int B = 4, vocab = 256;
     SplitMix64 rng(0xba7c511cULL);
@@ -5511,6 +5653,7 @@ int main(int argc, char** argv) {
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_volta_paged_splitk_parity", [&]() { test_volta_paged_splitk_parity(prop); });
+        run_if("test_paged_prefill70_parity", [&]() { test_paged_prefill70_parity(prop); });
         run_if("test_stage_pipeline_p2p_event_order", [&]() { test_stage_pipeline_p2p_event_order(); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
