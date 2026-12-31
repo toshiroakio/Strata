@@ -28,6 +28,7 @@
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_mxfp8_prefill.cuh"
 #include "glimmer_nvfp4_prefill.cuh"
+#include "glimmer_paged_prefill70.cuh"
 #include "glimmer_sm120_wave2.hpp"
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
@@ -1127,6 +1128,7 @@ struct DeviceWorkspace {
     bool is_uma = false;
     bool volta_prefill70_ok = false;
     bool volta_split70_ok = false;
+    bool volta_paged_prefill70_ok = false;
     bool volta_tables_init = false;
     bool volta_v70_scratch_init = false;
     cudaStream_t stream = nullptr;
@@ -3080,6 +3082,29 @@ struct GlimmerEngine::Impl {
                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                         kernels::split70::smem_bytes(8)));
                     w.volta_split70_ok = true;
+                }
+                if (max_optin_smem >= kernels::paged_prefill70::kSmemBytes &&
+                    sm70_attr_ok(kernels::k_paged_prefill_attention70<true, true>) &&
+                    sm70_attr_ok(kernels::k_paged_prefill_attention70<true, false>) &&
+                    sm70_attr_ok(kernels::k_paged_prefill_attention70<false, true>) &&
+                    sm70_attr_ok(kernels::k_paged_prefill_attention70<false, false>)) {
+                    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                        kernels::k_paged_prefill_attention70<true, true>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        kernels::paged_prefill70::kSmemBytes));
+                    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                        kernels::k_paged_prefill_attention70<true, false>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        kernels::paged_prefill70::kSmemBytes));
+                    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                        kernels::k_paged_prefill_attention70<false, true>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        kernels::paged_prefill70::kSmemBytes));
+                    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                        kernels::k_paged_prefill_attention70<false, false>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        kernels::paged_prefill70::kSmemBytes));
+                    w.volta_paged_prefill70_ok = true;
                 }
             }
             if (use_kvq_tc_split && w.sm_major >= 8) {
@@ -9364,7 +9389,21 @@ struct GlimmerEngine::Impl {
             }
             if (!paged_tc_ok) {
                 bool paged_v70_ok = false;
-                if (flags.volta_paged_splitk && model.num_gpus > 1 &&
+                // Opt-in Volta paged WMMA prefill for the batch chunk path
+                // (GLIMMER_EXPERIMENTAL_PAGED_PREFILL70, default OFF). Chunk prefill only:
+                // forward_paged_body(!is_batched_decode) is reached from
+                // forward_paged_tokens_slot / forward_paged_embeddings_slot, which fill one
+                // slot into every row - the invariant the kernel's shared K/V tiles require.
+                // With the flag off the default scalar path below is untouched.
+                if (flags.paged_prefill70 && !is_batched_decode && w.volta_paged_prefill70_ok &&
+                    B > 16 && (lfmt == kernels::KvCacheFmt::Q8_0 || lfmt == kernels::KvCacheFmt::Fp16)) {
+                    paged_v70_ok = kernels::launch_gqa_paged_prefill70(
+                        lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                        d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, w.stream);
+                }
+                if (!paged_v70_ok && flags.volta_paged_splitk && model.num_gpus > 1 &&
                     w.sm_major == 7 && w.kv_part_o != nullptr) {
                     const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) *
                                                static_cast<size_t>(cfg.n_head) *
