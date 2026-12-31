@@ -217,6 +217,9 @@ void test_defaults() {
     CHECK(!f.volta_paged_splitk);
     CHECK(!f.stage_pipeline);
     CHECK(!f.stage_graphs);
+    // Experimental continuous-batch prefill knobs default OFF.
+    CHECK(f.batch_prefill_chunk == 0);
+    CHECK(!f.batch_gpu_embed);
     CHECK(!f.vision_gpu_fast);
     CHECK(!f.vision_gpu_resident);
     CHECK(f.vision_fast_mode() == VisionFastMode::Off);
@@ -264,6 +267,8 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_GRAPHS", "ON"},
+        {"GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK", "1024"},
+        {"GLIMMER_EXPERIMENTAL_BATCH_GPU_EMBED", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
         {"GLIMMER_PACK_Q4K", "false"},
@@ -308,6 +313,8 @@ void test_all_env_vars_parsed() {
     CHECK(f.volta_paged_splitk);
     CHECK(f.stage_pipeline);
     CHECK(f.stage_graphs);
+    CHECK(f.batch_prefill_chunk == 1024);
+    CHECK(f.batch_gpu_embed);
     CHECK(f.vision_gpu_fast);
     CHECK(f.vision_gpu_resident);
     CHECK(f.vision_fast_mode() == VisionFastMode::Resident);
@@ -333,6 +340,8 @@ void test_bad_bool_words_and_vision_modes() {
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "false"},
         {"GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ", "false"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "false"},
+        // Int-typed override: a bool word must fall back to 0 (off), never atoi garbage.
+        {"GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "true"},
         {"GLIMMER_DRAFT_DEVICE", "0"},
     };
@@ -348,6 +357,7 @@ void test_bad_bool_words_and_vision_modes() {
     CHECK(f.vision_fast_mode() == VisionFastMode::Off);
     CHECK(!f.stage_pipeline);
     CHECK(!f.batch_radix_read);
+    CHECK(f.batch_prefill_chunk == 0);
     CHECK(f.draft_device == DraftDevicePref::Dev0);
 
     // Stream2Slot mode when fast=1 and resident=0.
@@ -369,6 +379,7 @@ void test_normalize_clamping() {
     f.kv_flash_fp32_override = 9;
     f.sm61_dp4a_override = -5;
     f.prefill_chunk = 16;
+    f.batch_prefill_chunk = 8;
     f.tap_pinned_override = 2;
     f.nc_deq_mib = 999999;
     f.ncxv_threads = -3;
@@ -384,6 +395,8 @@ void test_normalize_clamping() {
     CHECK(f.kv_flash_fp32_override == -1);
     CHECK(f.sm61_dp4a_override == -1);
     CHECK(f.prefill_chunk == 64);
+    // Batch chunk floor: below-minimum positive values clamp up to kMinPrefillChunk.
+    CHECK(f.batch_prefill_chunk == 64);
     CHECK(f.tap_pinned_override == -1);
     CHECK(f.nc_deq_mib == 16384);
     CHECK(f.ncxv_threads == 0);
@@ -393,6 +406,7 @@ void test_normalize_clamping() {
     f.kv_splits_t1 = 100;
     f.kv_splits_t16 = -7;
     f.prefill_chunk = 65536;
+    f.batch_prefill_chunk = 65536;
     f.kv_resident_override = -9;
     f.nc_deq_mib = -9;
     f.v70_blocks = 99999;
@@ -401,6 +415,8 @@ void test_normalize_clamping() {
     CHECK(f.kv_splits_t1 == 64);
     CHECK(f.kv_splits_t16 == 1);
     CHECK(f.prefill_chunk == 8192);
+    // Above-max batch floor clamps down to kMaxBatchPrefillChunk.
+    CHECK(f.batch_prefill_chunk == 4096);
     CHECK(f.kv_resident_override == -1);
     CHECK(f.nc_deq_mib == -1);
     CHECK(f.v70_blocks == 4096);

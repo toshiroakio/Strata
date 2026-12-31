@@ -582,6 +582,25 @@ void test_four_v100_8x1m_real_gguf_budget() {
               "every real-GGUF stage fits within post-reserve V100 VRAM");
     }
 
+    // Experimental batch-chunk floor (GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK): the plan must
+    // budget the raised chunk (larger scratch tier + wider SWA ring) and the real-GGUF placement
+    // must still fit with global KV kept at Q8_0. The default plans above are unchanged (floor=0).
+    req.batch_prefill_chunk_floor = 1024;
+    const GlimmerPlacementPlan floor_plan = plan_glimmer_placement(req);
+    CHECK(floor_plan.swa_ring_tokens == 3072,
+          "1024-token batch-chunk floor widens the 8-slot SWA ring to 2048+1024");
+    CHECK(floor_plan.global_kv_format == GlimmerKvFormat::Q8_0,
+          "batch-chunk floor keeps global KV at Q8_0");
+    CHECK(floor_plan.swa_kv_bytes > plan.swa_kv_bytes,
+          "floored plan budgets strictly more SWA KV than the default plan");
+    CHECK(floor_plan.multi_gpu_partition_valid,
+          "real-GGUF four-GPU placement fits with a 1024-token batch-chunk floor");
+    for (int d = 0; d < 4; ++d) {
+        CHECK(floor_plan.multi_gpu_partition.utilization[static_cast<size_t>(d)] <= 1.0,
+              "every stage still fits within post-reserve V100 VRAM under the chunk floor");
+    }
+    req.batch_prefill_chunk_floor = 0;
+
     req.kv_override = GlimmerKvFormat::Q4_1;
     const GlimmerPlacementPlan q4_plan = plan_glimmer_placement(req);
     CHECK(q4_plan.global_kv_format == GlimmerKvFormat::Q4_1,

@@ -239,6 +239,10 @@ struct GlimmerRuntimeFlags {
     static constexpr int kMaxGlobalLayers = 13;
     static constexpr int kMinPrefillChunk = 64;
     static constexpr int kMaxPrefillChunk = 8192;
+    // Upper bound for the experimental continuous-batch prefill chunk override. 4096 matches
+    // the largest chunk estimate_prefill_scratch_bytes() models (1664 MiB); larger values would
+    // need a new scratch tier before they could be budgeted honestly.
+    static constexpr int kMaxBatchPrefillChunk = 4096;
     static constexpr int kDefaultKvSplitsT1 = 64;
     static constexpr int kDefaultKvSplitsT16 = 32;
     static constexpr int kDefaultV70Blocks = 240;
@@ -294,6 +298,17 @@ struct GlimmerRuntimeFlags {
     bool volta_paged_splitk = false;       // GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK
     bool stage_pipeline = false;           // GLIMMER_EXPERIMENTAL_STAGE_PIPELINE
     bool stage_graphs = false;              // GLIMMER_EXPERIMENTAL_STAGE_GRAPHS
+    // Experimental continuous-batch prefill throughput knobs (default OFF; solo path never affected).
+    // batch_prefill_chunk raises the multi-GPU batch prefill chunk above the 256-token planner
+    // default (0 = off, else clamped to [kMinPrefillChunk, kMaxBatchPrefillChunk]). The placement
+    // plan budgets the same floor so VRAM estimates stay honest; every activation/prefill buffer
+    // is sized by the resolved chunk, so no consumer can observe a different size.
+    int batch_prefill_chunk = 0;            // GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK
+    // batch_gpu_embed gathers + dequantizes prefill-chunk embeddings on the GPU from the
+    // zero-copy host-mapped table (same kernel the batched decode path already uses) instead of
+    // the scalar CPU dequant + T*H*4 FP32 H2D per chunk. Opt-in because the kernel accumulates
+    // the RMS sum in float rather than the host path's double.
+    bool batch_gpu_embed = false;           // GLIMMER_EXPERIMENTAL_BATCH_GPU_EMBED
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
 
@@ -346,6 +361,15 @@ struct GlimmerRuntimeFlags {
         } else if (prefill_chunk > 0) {
             if (prefill_chunk < kMinPrefillChunk) prefill_chunk = kMinPrefillChunk;
             else if (prefill_chunk > kMaxPrefillChunk) prefill_chunk = kMaxPrefillChunk;
+        }
+        // Experimental batch chunk override: 0 stays off; any positive value is clamped into
+        // [kMinPrefillChunk, kMaxBatchPrefillChunk] so engine-side sizing can never see a
+        // chunk below the C64 minimum or above the largest budgeted scratch tier.
+        if (batch_prefill_chunk < 0) {
+            batch_prefill_chunk = 0;
+        } else if (batch_prefill_chunk > 0) {
+            if (batch_prefill_chunk < kMinPrefillChunk) batch_prefill_chunk = kMinPrefillChunk;
+            else if (batch_prefill_chunk > kMaxBatchPrefillChunk) batch_prefill_chunk = kMaxBatchPrefillChunk;
         }
         if (tap_pinned_override < -1 || tap_pinned_override > 1) {
             tap_pinned_override = -1;
@@ -436,6 +460,16 @@ struct GlimmerRuntimeFlags {
         f.volta_paged_splitk = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK"), false);
         f.stage_pipeline = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_PIPELINE"), false);
         f.stage_graphs = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_STAGE_GRAPHS"), false);
+        // 0 = off. Bool words and other non-numeric inputs fall back to off (never atoi-to-zero);
+        // positive values are clamped into [kMinPrefillChunk, kMaxBatchPrefillChunk] by normalize().
+        {
+            int parsed = 0;
+            if (parse_env_int_strict(lookup("GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK"),
+                                     0, std::numeric_limits<int>::max(), parsed)) {
+                f.batch_prefill_chunk = parsed;
+            }
+        }
+        f.batch_gpu_embed = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_BATCH_GPU_EMBED"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
 

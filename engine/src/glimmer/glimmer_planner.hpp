@@ -337,6 +337,11 @@ struct GlimmerPlacementRequest {
     bool has_vision = false;
     bool selective_cpu_split = false;  // when true, concentrate CPU FFN groups on fewer layers
     GlimmerArchClass arch_override = GlimmerArchClass::Unknown;
+    // Experimental floor for the continuous-batch prefill chunk (0 = off). When set and
+    // parallel > 1, the placement budgets scratch and SWA-ring bytes for max(default batch
+    // chunk, floor) tokens so the VRAM estimate matches what the engine will actually run.
+    // Never shrinks anything; ignored for solo (parallel == 1) placements.
+    int batch_prefill_chunk_floor = 0;
 };
 
 struct GlimmerPlacementPlan {
@@ -514,8 +519,16 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     // Only drop SWA to Q8_0 when parallel > 32 or VRAM is tight.
     plan.prefill_chunk = (plan.parallel > 1) ? plan.tuning.preferred_batch_chunk
                                              : plan.tuning.default_prefill_chunk;
-    const int placement_scratch_chunk = (plan.parallel > 1)
-        ? glimmer_batch_prefill_chunk(plan.parallel) : plan.prefill_chunk;
+    // Experimental batch-chunk floor (req.batch_prefill_chunk_floor, 0 = off). Budget the
+    // chunk the engine will actually run for continuous batch so scratch and SWA-ring VRAM
+    // estimates stay honest. Never shrinks the default; ignored for solo placements.
+    const int batch_floor = (plan.parallel > 1) ? std::max(0, req.batch_prefill_chunk_floor) : 0;
+    // The chunk continuous batch runs at: the planner default raised by the experimental floor.
+    // With floor = 0 this is exactly the historical value, so default plans are bit-identical.
+    const int effective_batch_chunk = (plan.parallel > 1)
+        ? std::max(glimmer_batch_prefill_chunk(plan.parallel), batch_floor)
+        : plan.prefill_chunk;
+    const int placement_scratch_chunk = effective_batch_chunk;
     // On tight discrete cards (<= 13 GiB usable), compact solo prefill chunk to 128 when 256 would spill FFN.
     if (plan.parallel == 1 && !req.is_uma && total_usable_vram <= 13ull * kGiB &&
         plan.prefill_chunk > 128 &&
@@ -523,8 +536,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         plan.prefill_chunk = 128;
     }
     const int swa_slack = (plan.parallel > 1)
-        ? ((plan.parallel <= 4) ? std::max(glimmer_batch_prefill_chunk(plan.parallel), 2048)
-                                : glimmer_batch_prefill_chunk(plan.parallel))
+        ? ((plan.parallel <= 4) ? std::max(effective_batch_chunk, 2048)
+                                : effective_batch_chunk)
         : plan.prefill_chunk;
     plan.swa_ring_tokens = kGlimmerSwaWindow + swa_slack;
     const uint64_t swa_fp16_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, GlimmerKvFormat::Fp16);
