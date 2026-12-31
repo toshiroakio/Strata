@@ -8184,8 +8184,8 @@ struct GlimmerEngine::Impl {
     // slice; nullptr keeps the historical single-ring solo behavior. taps_src
     // overrides the tap row base (batch verify taps are slot-strided).
     void ingest_draft_taps_body(int T, const float* taps_src = nullptr,
-                                const std::vector<__half>* rings_k = nullptr,
-                                const std::vector<__half>* rings_v = nullptr) {
+                                const std::vector<__half*>* rings_k = nullptr,
+                                const std::vector<__half*>* rings_v = nullptr) {
         const auto& dc = model.df_cfg;
         auto& w = ws[model.draft_device];
         const int dcap = draft_kv_ring_cap;
@@ -8308,8 +8308,8 @@ struct GlimmerEngine::Impl {
     // Batched DFlash-2 (opt-in): rings_k/rings_v select a slot's draft ring
     // slice; nullptr keeps the historical single-ring solo behavior.
     void draft_propose_body_gpu(DeviceWorkspace& w, bool gpu_anchor_emb, bool gpu_sel_in_graph,
-                                const std::vector<__half>* rings_k = nullptr,
-                                const std::vector<__half>* rings_v = nullptr) {
+                                const std::vector<__half*>* rings_k = nullptr,
+                                const std::vector<__half*>* rings_v = nullptr) {
         const auto& dc = model.df_cfg;
         const auto& cfg = model.cfg;
         const int M = dc.block_size; // 16
@@ -8716,7 +8716,7 @@ struct GlimmerEngine::Impl {
         dflash_slots.cancel_slot(slot, serr);
     }
 
-    void dflash_ring_vecs(int slot, std::vector<__half>& ks, std::vector<__half>& vs) const {
+    void dflash_ring_vecs(int slot, std::vector<__half*>& ks, std::vector<__half*>& vs) const {
         const int n_layers = model.df_cfg.n_layers;
         ks.assign(static_cast<size_t>(n_layers), nullptr);
         vs.assign(static_cast<size_t>(n_layers), nullptr);
@@ -8748,7 +8748,7 @@ struct GlimmerEngine::Impl {
             return false;
         }
         kernels::k_set_int<<<1, 1, 0, dw.stream>>>(dw.d_pos, pos0);
-        std::vector<__half> ks, vs;
+        std::vector<__half*> ks, vs;
         dflash_ring_vecs(slot, ks, vs);
         const float* taps = dw.taps +
             static_cast<size_t>(taps_row0) * 5u * static_cast<size_t>(model.cfg.n_embd);
@@ -8818,7 +8818,7 @@ struct GlimmerEngine::Impl {
 
         // 1. Per-slot draft proposals (sequential chains on the draft device).
         GLIMMER_CUDA_CHECK(cudaSetDevice(draft_dev));
-        std::vector<__half> ring_ks, ring_vs;
+        std::vector<__half*> ring_ks, ring_vs;
         for (int i = 0; i < B_run; ++i) {
             const int slot = step_slots[static_cast<size_t>(i)];
             auto& st = batch_slots_state[static_cast<size_t>(slot)];
