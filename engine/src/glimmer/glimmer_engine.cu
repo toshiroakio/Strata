@@ -2522,6 +2522,10 @@ struct GlimmerEngine::Impl {
         if (flags.kv_resident_override >= 0) {
             preq.kv_resident_override = std::clamp(flags.kv_resident_override, 0, kGlimmerGlobalLayers);
         }
+        // Experimental continuous-batch prefill chunk floor (GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK):
+        // the planner budgets scratch and SWA-ring VRAM for max(default batch chunk, floor) so the
+        // estimate matches what the engine runs. Ignored for solo placements; 0 = off.
+        preq.batch_prefill_chunk_floor = flags.batch_prefill_chunk;
         uint64_t vram_cap_override_bytes = 0ull;
         if (flags.vram_gib_cap >= GlimmerRuntimeFlags::kMinVramGibCap) {
             vram_cap_override_bytes = static_cast<uint64_t>(flags.vram_gib_cap * static_cast<double>(kGiB));
@@ -2609,6 +2613,15 @@ struct GlimmerEngine::Impl {
             if (parallel_slots == 1 && tight_vram && plan.total_cpu_ffn_bytes > 0 && kMaxChunk > 128) {
                 kMaxChunk = 128; // Saves ~180 MiB activation scratch on 12 GB spilled cards
             }
+        }
+        // Experimental (GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK, default OFF): raise the
+        // activation-buffer ceiling for continuous batch so every kMaxChunk-sized buffer
+        // (res, x_norm, FFN arenas, slot-id staging, pinned embedding/token scratch, handoff
+        // staging) covers the larger chunk. Batch mode only -- solo runs resolve exactly as
+        // before. The planner budgeted the same floor via preq.batch_prefill_chunk_floor.
+        if (parallel_slots > 1 && flags.batch_prefill_chunk > 0) {
+            kMaxChunk = std::max(kMaxChunk,
+                std::min(flags.batch_prefill_chunk, GlimmerRuntimeFlags::kMaxBatchPrefillChunk));
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
@@ -2934,7 +2947,13 @@ struct GlimmerEngine::Impl {
         paged_batch_active = (parallel_slots > 1);
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
-            batch_prefill_chunk = std::min(kMaxChunk, glimmer_batch_prefill_chunk(parallel_slots));
+            // Experimental floor (GLIMMER_EXPERIMENTAL_BATCH_PREFILL_CHUNK, default OFF): raise
+            // the continuous-batch prefill chunk above the 256/64 planner default. kMaxChunk was
+            // already raised above so every activation buffer is sized for it; the planner
+            // budgeted the same floor. With the flag off this is the historical value exactly.
+            const int batch_chunk_floor = std::max(0, flags.batch_prefill_chunk);
+            batch_prefill_chunk = std::min(kMaxChunk,
+                std::max(glimmer_batch_prefill_chunk(parallel_slots), batch_chunk_floor));
             const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
                                             ? std::max(batch_prefill_chunk, 2048)
                                             : batch_prefill_chunk;
@@ -9548,8 +9567,23 @@ struct GlimmerEngine::Impl {
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
-        wait_h_emb();
-        model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+        // Experimental (GLIMMER_EXPERIMENTAL_BATCH_GPU_EMBED, default OFF): gather + dequantize
+        // the chunk embeddings on the GPU from the zero-copy host-mapped table -- the same
+        // kernel the batched decode path already uses -- instead of the scalar CPU dequant and
+        // the T*H*4 FP32 H2D per chunk. Only T*4 bytes of token IDs cross PCIe. Falls back to
+        // the host path whenever the table is not GPU-gatherable. Disabled while the stage
+        // pipeline is on: that path fences h_tok_ids reuse with bank events, not ev_tok_h2d.
+        // Opt-in because the kernel accumulates the RMS sum in float rather than the host
+        // path's double (the decode path already runs these numerics in production).
+        const bool gpu_emb = flags.batch_gpu_embed && can_gpu_embed() &&
+                             !flags.stage_pipeline && T <= kMaxChunk;
+        if (gpu_emb) {
+            wait_h_tok();
+            std::memcpy(h_tok_ids.get(), token_ids, static_cast<size_t>(T) * sizeof(int32_t));
+        } else {
+            wait_h_emb();
+            model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+        }
         for (int i = 0; i < T; ++i) {
             h_prefill_slot_ids[static_cast<size_t>(i)] = slot;
             h_prefill_slot_pos[static_cast<size_t>(i)] = pos0 + i;
@@ -9561,12 +9595,23 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             w.d_prefill_slot_pos, h_prefill_slot_pos.data(),
             static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.res, h_emb.get(), static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
-        h_emb_busy = true;
-        h_emb_busy_dev = 0;
+        if (gpu_emb) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_tok_ids, h_tok_ids.get(),
+                static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
+            h_tok_busy = true;
+            // Stream-ordered after the ID upload; w.res is consumed by forward_paged_body on
+            // this same stream (layer 0 lives on device 0), exactly as in the decode path.
+            gather_embed_gpu(w, w.d_tok_ids, w.res, T, /*rms_norm=*/true);
+        } else {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.res, h_emb.get(), static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
 
         forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
                            logit_mode, capture_taps, /*is_batched_decode=*/false);
