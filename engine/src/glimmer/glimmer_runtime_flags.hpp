@@ -310,6 +310,7 @@ struct GlimmerRuntimeFlags {
     // the scalar CPU dequant + T*H*4 FP32 H2D per chunk. Opt-in because the kernel accumulates
     // the RMS sum in float rather than the host path's double.
     bool batch_gpu_embed = false;           // GLIMMER_EXPERIMENTAL_BATCH_GPU_EMBED
+    bool batch_dflash = false;              // GLIMMER_EXPERIMENTAL_BATCH_DFLASH
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
 
@@ -472,6 +473,7 @@ struct GlimmerRuntimeFlags {
             }
         }
         f.batch_gpu_embed = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_BATCH_GPU_EMBED"), false);
+        f.batch_dflash = parse_env_bool(lookup("GLIMMER_EXPERIMENTAL_BATCH_DFLASH"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
 
