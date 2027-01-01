@@ -6,13 +6,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md) first.
+        Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/toshiroakio/Strata/blob/main/.github/CONTRIBUTING.md) first.
 
-        Search the [open and closed issues](https://github.com/Niko1221/Strata/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
+        Search the [open and closed issues](https://github.com/toshiroakio/Strata/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
 
         Write only what you observed yourself. Do not guess at steps, errors, hardware, or severity, and do not file batch issue dumps from automated static-analysis scans.
 
-        **Safety notice:** Download Strata only from [official GitHub Releases](https://github.com/Niko1221/Strata/releases) or WinGet (`Niko1221.Strata`). **Never copy-paste or run shell/PowerShell commands** (such as `irm ... | iex`, `curl ... | sh`, or encoded scripts) posted by unknown commenters or pointing to third-party domains/repositories.
+        **Safety notice:** Download Strata only from [official GitHub Releases](https://github.com/toshiroakio/Strata/releases) or WinGet (`Niko1221.Strata`). **Never copy-paste or run shell/PowerShell commands** (such as `irm ... | iex`, `curl ... | sh`, or encoded scripts) posted by unknown commenters or pointing to third-party domains/repositories.
 
         **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
   - type: dropdown
@@ -122,5 +122,5 @@ body:
       value: |
         A couple of extras that help a lot:
 
-        - Check the [troubleshooting page](https://github.com/Niko1221/Strata/blob/main/docs/TROUBLESHOOTING.md) first, many reports are already solved there.
+        - Check the [troubleshooting page](https://github.com/toshiroakio/Strata/blob/main/docs/TROUBLESHOOTING.md) first, many reports are already solved there.
         - Remove any API keys, bearer tokens, passwords, and private local paths from logs before attaching them.

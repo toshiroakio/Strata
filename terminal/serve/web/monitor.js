@@ -86,11 +86,20 @@ function list() {
       b = document.createElement("button");
       b.className = "request";
       b.dataset.request = r.id;
-      const span = className => Object.assign(document.createElement("span"), {className});
-      const row = span("row");
-      row.append(span(""), span("tag"));
-      b.append(row, span("endpoint"), span("small"));
       b.setAttribute("aria-controls","selection");
+      // Built node by node (test_monitor pins that no markup string ever reaches this page): the same structure
+      // the old markup had -- row(time, tag), endpoint, meta -- filled below through textContent.
+      const row = document.createElement("span");
+      row.className = "row";
+      const when = document.createElement("span");
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      row.append(when, tag);
+      const endpoint = document.createElement("span");
+      endpoint.className = "endpoint";
+      const meta = document.createElement("span");
+      meta.className = "small";
+      b.append(row, endpoint, meta);
       buttons.set(r.id, b);
     }
     const label = [r.id,seconds(r.wallclock_s),r.stream ? "Stream" : "JSON",r.http_status && "HTTP " + r.http_status].filter(Boolean).join(" · ");

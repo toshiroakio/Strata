@@ -1,0 +1,448 @@
+diff --git a/engine/include/strata/core/conversation_spill.hpp b/engine/include/strata/core/conversation_spill.hpp
+--- a/engine/include/strata/core/conversation_spill.hpp
++++ b/engine/include/strata/core/conversation_spill.hpp
+@@ -12,6 +12,9 @@
+ //
+ // Budget: min(32 GiB, 25% of the free space), never below the free-space floor; a write reserves its estimate first and
+ // the reservation counts until the write ends (temporary files included).
++//
++// A layer split's conversation is one file per stage (`conv-N.session`, then `conv-N.s1.session` ...); its index file (persistent
++// folder) counts them (SPM3: the file count after the magic; SPM2 stays the loop_key index and SPM1 the plain one).
+ 
+ #include "strata/core/conversation_cache.hpp"
+ #include "strata/core/conversation_file.hpp"
+@@ -230,9 +233,9 @@ class SpillNamespace {
+     bool persistent() const { return persistent_; }
+     bool is_open() const { return !dir_.empty(); }
+     const std::filesystem::path& dir() const { return dir_; }
+-    /// the file of parked conversation `serial` (a session file; written to a temporary name first by session_file_write)
+-    std::filesystem::path file_for(uint64_t serial) const {
+-        return dir_ / ("conv-" + std::to_string(serial) + ".session");
++    /// the file of parked conversation `serial`, stage `part` (a session file; written to a temporary name first by session_file_write)
++    std::filesystem::path file_for(uint64_t serial, size_t part = 0) const {
++        return dir_ / ("conv-" + std::to_string(serial) + (part ? ".s" + std::to_string(part) : std::string()) + ".session");
+     }
+ 
+     /// Removes the folders under `root` that are named like a namespace, are real folders (not links) and whose lock can be
+@@ -273,7 +276,8 @@ class ConversationSpill {
+ public:
+     struct Entry {
+         uint64_t serial = 0;
+-        std::filesystem::path file;
++        std::filesystem::path file;                      // the first stage's
++        size_t parts = 1;                                // files: one per layer-split stage
+         uint64_t bytes = 0;
+         bool cvec = false;
+ #ifdef STRATA_WITH_LOOP
+@@ -321,7 +325,8 @@ class ConversationSpill {
+     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
+     /// lock, under a budget reserved for it.
+     bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+-        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
++        const size_t parts = 1 + image.stage_images.size();
++        const uint64_t need = (uint64_t) image.bytes() + (uint64_t(parts) << 20);   // the payload and the files' own tables
+         uint64_t serial = 0;
+         std::filesystem::path f;
+         {
+@@ -338,27 +343,29 @@ class ConversationSpill {
+             serial = next_serial_++;
+             f = ns_.file_for(serial);
+         }
+-        size_t written = 0;
+-        const bool ok = session_file_write(f.string(), image, id, written, error);
+-        if (!ok) {
+-            std::error_code ec;
+-            std::filesystem::remove(f, ec);
+-        }
+         Entry e;
+-        if (ok) {
++        e.serial = serial; e.file = f; e.parts = parts;
++        bool ok = true;
++        uint64_t written = 0;
++        for (size_t k = 0; ok && k < parts; ++k) {   // (session_file_write writes the image it is given, not its stage images)
++            size_t n = 0;
++            ok = session_file_write(ns_.file_for(serial, k).string(), k ? image.stage_images[k - 1] : image, id, n, error);
++            written += n;
++        }
++        if (!ok) {
++            remove_files(e);
++        } else {
++            e.bytes = written; e.cvec = image.cvec;
+ #ifdef STRATA_WITH_LOOP
+-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
+-#else
+-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
++            e.loop_key = image.loop_key;
+ #endif
+             e.live = stub(image.live);
+             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+         }
+         std::lock_guard<std::mutex> lk(mu_);
+         budget_.finish(need, ok ? written : 0);
+         if (ok && ns_.persistent() && !meta_write(f, e, id)) {
+-            std::error_code ec;
+-            std::filesystem::remove(f, ec);
++            remove_files(e);
+             budget_.drop(written);
+             error = "the entry's index file could not be written";
+             return false;
+@@ -402,32 +409,41 @@ class ConversationSpill {
+         return m;
+     }
+ 
+-    /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
+-    /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
++    /// Reads entry `serial` back into `out` (the identity checked; the first stage's file bounded by `limits`, a later stage's by
++    /// its RAM preflight only - the caller validates every stage image against its runtime) and removes the entry.  False: `out` is
++    /// unchanged and the entry is gone (or was not there).  The files are read outside the lock: the entry leaves the list first.
+     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
+                      std::string& error) {
+-        std::filesystem::path f;
++        Entry e;
+         {
+             std::lock_guard<std::mutex> lk(mu_);
+             const size_t i = index_locked(serial);
+             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
+-            f = entries_[i].file;
++            e.serial = serial; e.file = entries_[i].file; e.parts = entries_[i].parts;
+             if (ns_.persistent()) {   // kept: a restart finds it again; the next spill that extends it replaces it
+                 entries_[i].used = ++tick_;
+                 std::error_code ec;
+-                std::filesystem::last_write_time(meta_path(f), std::filesystem::file_time_type::clock::now(), ec);
++                std::filesystem::last_write_time(meta_path(e.file), std::filesystem::file_time_type::clock::now(), ec);
+             } else {
+                 budget_.drop(entries_[i].bytes);
+                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+             }
+         }
+         const bool keep = persistent_now();
++        SessionReadLimits stage_limits;
++        stage_limits.admit = limits.admit;
+         SavedConversation image;
+-        size_t read = 0;
+-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
++        bool ok = true;
++        for (size_t k = 0; k < e.parts; ++k) {
++            SavedConversation part;
++            size_t read = 0;
++            ok = session_file_read(ns_.file_for(serial, k).string(), id, part, read, error, k ? stage_limits : limits);
++            if (!ok) break;
++            if (k == 0) image = std::move(part);
++            else image.stage_images.push_back(std::move(part));
++        }
+         if (!keep) {
+-            std::error_code ec;
+-            std::filesystem::remove(f, ec);
++            remove_files(e);
+         } else if (!ok) {
+             drop_serial(serial);   // (a file that does not read back is not tried again)
+         }
+@@ -533,14 +549,16 @@ class ConversationSpill {
+     }
+     static bool meta_write(const std::filesystem::path& f, const Entry& e, const SessionFileIdentity& id) {
+ #ifdef STRATA_WITH_LOOP
+-        std::string b = e.loop_key != 0 ? "SPM2" : "SPM1";
++        // SPM2: a loop_key index (its key after the cvec byte); SPM3: a layer split's entry, its file count after the magic
++        std::string b = e.parts > 1 ? "SPM3" : (e.loop_key != 0 ? "SPM2" : "SPM1");
+ #else
+-        std::string b = "SPM1";
++        std::string b = e.parts > 1 ? "SPM3" : "SPM1";   // SPM3: a layer split's entry, its file count after the magic
+ #endif
++        if (e.parts > 1) put_pod(b, (uint32_t) e.parts);
+         put_pod(b, id.model); put_pod(b, id.config);
+ #ifdef STRATA_WITH_LOOP
+         put_pod(b, (uint8_t) e.cvec);
+-        if (e.loop_key != 0) put_pod(b, e.loop_key);
++        if (e.loop_key != 0 || e.parts > 1) put_pod(b, e.loop_key);   // (SPM3 always carries the slot: read side matches on split)
+         put_pod(b, e.bytes);
+ #else
+         put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
+@@ -588,10 +606,15 @@ class ConversationSpill {
+         std::vector<fs::path> all;
+         for (fs::directory_iterator it(ns_.dir(), ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+         auto serial_of = [](const fs::path& p, uint64_t& out) {
+-            const std::string n = p.stem().string();   // conv-<serial>
++            const std::string n = p.stem().string();   // conv-<serial>, or conv-<serial>.s<stage> (a layer split's later stage)
+             if (n.size() < 6 || n.compare(0, 5, "conv-") != 0) return false;
+             out = 0;
+-            for (size_t i = 5; i < n.size(); ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
++            size_t i = 5;
++            for (; i < n.size() && n[i] != '.'; ++i) { if (n[i] < '0' || n[i] > '9') return false; out = out * 10 + (uint64_t)(n[i] - '0'); }
++            if (i == 5) return false;
++            if (i == n.size()) return true;
++            if (n.size() < i + 3 || n[i + 1] != 's') return false;
++            for (size_t j = i + 2; j < n.size(); ++j) if (n[j] < '0' || n[j] > '9') return false;
+             return true;
+         };
+         std::vector<uint64_t> seen;
+@@ -600,7 +623,8 @@ class ConversationSpill {
+             uint64_t serial = 0;
+             std::error_code e2;
+             const fs::path sess = fs::path(p).replace_extension(".session");
+-            bool good = serial_of(p, serial) && fs::is_regular_file(sess, e2) && fs::is_regular_file(p, e2);
++            bool good = p.stem().string().find('.') == std::string::npos && serial_of(p, serial) && fs::is_regular_file(sess, e2) &&
++                        fs::is_regular_file(p, e2);
+             Found f;
+             if (good) {
+                 std::string b;
+@@ -613,20 +637,28 @@ class ConversationSpill {
+                 Rd r{b};
+ #ifdef STRATA_WITH_LOOP
+                 const bool is_v2 = b.size() >= 4 && b.compare(0, 4, "SPM2") == 0;
+-                good = good && (is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
++                const bool split = b.size() >= 4 && b.compare(0, 4, "SPM3") == 0;   // a layer split's entry: its file count follows the magic
++                good = good && (split || is_v2 || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
+ #else
+-                good = good && b.compare(0, 4, "SPM1") == 0;
++                const bool split = b.size() >= 4 && b.compare(0, 4, "SPM3") == 0;
++                good = good && (split || (b.size() >= 4 && b.compare(0, 4, "SPM1") == 0));
+ #endif
+                 if (good) {
+                     r.at = 4;
++                    f.e.parts = split ? r.pod<uint32_t>() : 1;
+                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
+                     f.e.cvec = r.pod<uint8_t>() != 0;
+ #ifdef STRATA_WITH_LOOP
+-                    f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
++                    f.e.loop_key = (is_v2 || split) ? r.pod<uint64_t>() : 0;   // (SPM3 carries the slot whenever the loop build wrote it)
+ #endif
+                     f.e.bytes = r.pod<uint64_t>();
+-                    good = !r.bad && model == id.model && config == id.config && fs::file_size(sess, e2) == f.e.bytes && !e2 &&
+-                           get_ckpt(r, f.e.live, f.e.bytes);
++                    good = !r.bad && f.e.parts >= 1 && f.e.parts <= 64 && model == id.model && config == id.config;
++                    uint64_t on_disk = 0;   // every stage's file is there and together they are the size written
++                    for (size_t k = 0; good && k < f.e.parts; ++k) {
++                        on_disk += fs::file_size(ns_.file_for(serial, k), e2);
++                        good = !e2;
++                    }
++                    good = good && on_disk == f.e.bytes && get_ckpt(r, f.e.live, f.e.bytes);
+                     const uint64_t nc = good ? r.pod<uint64_t>() : 0;
+                     for (uint64_t i = 0; good && i < nc; ++i) { ConversationCheckpoint c; good = get_ckpt(r, c, f.e.bytes); if (good) f.e.checkpoints.push_back(std::move(c)); }
+                     good = good && !r.bad;
+@@ -653,10 +685,14 @@ class ConversationSpill {
+         while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
+         return entries_.size();
+     }
+-    void drop_locked(size_t i) {
++    /// an entry's index (first: a removed entry is never adopted again) and files
++    void remove_files(const Entry& e) const {
+         std::error_code ec;
+-        std::filesystem::remove(meta_path(entries_.at(i).file), ec);
+-        std::filesystem::remove(entries_.at(i).file, ec);
++        std::filesystem::remove(meta_path(e.file), ec);
++        for (size_t k = 0; k < e.parts; ++k) std::filesystem::remove(ns_.file_for(e.serial, k), ec);
++    }
++    void drop_locked(size_t i) {
++        remove_files(entries_.at(i));
+         budget_.drop(entries_[i].bytes);
+         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+     }
+
+diff --git a/engine/src/core/conversation_spill_test.cpp b/engine/src/core/conversation_spill_test.cpp
+--- a/engine/src/core/conversation_spill_test.cpp
++++ b/engine/src/core/conversation_spill_test.cpp
+@@ -412,6 +412,80 @@ int main() {
+         }
+         sp.close();
+     }
++    {   // a layer split's conversation (one file per stage), in a per-process folder and in the persistent one
++        auto split_img = [](std::vector<int32_t> ids, uint8_t fill) {
++            SavedConversation s;
++            s.live.ids = ids;
++            s.live.gdn.assign(1 << 16, fill);
++            s.cvec = true;
++            ConversationCheckpoint c;
++            c.ids = {ids[0]};
++            s.checkpoints.push_back(c);
++            SavedConversation stage = s;
++            stage.live.gdn.assign(1 << 16, (uint8_t) (fill + 1));
++            s.stage_images.push_back(stage);
++            return s;
++        };
++        const SessionFileIdentity id{11, 22}, other{11, 23};
++        const fs::path kroot = root / "split-root";
++        std::string err;
++        {
++            ConversationSpill sp;
++            check(sp.open(kroot, 64 << 20, err) && !sp.persistent(), "a per-process folder");
++            check(sp.put(split_img({1, 2, 3}, 5), id, err) && sp.size() == 1, "a split entry");
++            check(fs::exists(sp.dir() / "conv-1.session") && fs::exists(sp.dir() / "conv-1.s1.session"), "one file per stage");
++            SavedConversation back;
++            const auto m = sp.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true);
++            check(m.tokens == 3 && sp.take_serial(m.serial, id, {}, back, err) && back.live.gdn == std::vector<uint8_t>(1 << 16, 5) &&
++                  back.stage_images.size() == 1 && back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 6),
++                  "read back with its stage image, byte for byte");
++            check(sp.size() == 0 && !fs::exists(sp.dir() / "conv-1.session") && !fs::exists(sp.dir() / "conv-1.s1.session"),
++                  "a taken entry's files go");
++            sp.close();
++        }
++        fs::path pdir;
++        {
++            ConversationSpill sp;
++            check(sp.open(kroot, 64 << 20, err, nullptr, &id) && sp.persistent() && sp.size() == 0, "the persistent folder opens empty");
++            pdir = sp.dir();
++            check(sp.put(split_img({1, 2, 3}, 5), id, err) && sp.put(split_img({7, 8}, 6), id, err) && sp.size() == 2, "two split entries");
++            check(fs::exists(pdir / "conv-1.s1.session") && fs::exists(pdir / "conv-1.meta"), "the stage file and the index");
++            SavedConversation back;
++            const auto m = sp.best(std::vector<int32_t>{7, 8, 9}, {}, true);
++            check(m.tokens == 2 && sp.take_serial(m.serial, id, {}, back, err) && back.stage_images.size() == 1 &&
++                  back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 7) && sp.size() == 2 &&
++                  fs::exists(pdir / "conv-2.s1.session"), "read back whole; the persistent entry stays");
++            touch(pdir / "conv-9.s1.session");   // a later stage's file no index lists
++            sp.close();
++        }
++        {
++            ConversationSpill sp;
++            size_t adopted = 0;
++            check(sp.open(kroot, 64 << 20, err, nullptr, &id, &adopted) && adopted == 2, "the next start adopts both split entries");
++            check(!fs::exists(pdir / "conv-9.s1.session"), "a stage file no index lists goes at that start");
++            SavedConversation back;
++            const auto m = sp.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true);
++            check(m.tokens == 3 && sp.take_serial(m.serial, id, {}, back, err) && back.stage_images.size() == 1 &&
++                  back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 6), "an adopted split entry reads back whole");
++            std::error_code e2;
++            fs::remove(pdir / "conv-2.s1.session", e2);   // a damaged entry: one stage file lost
++            sp.close();
++        }
++        {
++            ConversationSpill sp;
++            size_t adopted = 0;
++            check(sp.open(kroot, 64 << 20, err, nullptr, &id, &adopted) && adopted == 1 && !fs::exists(pdir / "conv-2.session") &&
++                  !fs::exists(pdir / "conv-2.meta"), "an entry with a stage file missing is not adopted and goes");
++            sp.close();
++        }
++        {
++            ConversationSpill sp;
++            size_t adopted = 0;
++            check(sp.open(kroot, 64 << 20, err, nullptr, &other, &adopted) && adopted == 0 && !fs::exists(pdir / "conv-1.s1.session"),
++                  "other settings: none adopted, their stage files went");
++            sp.close();
++        }
++    }
+     fs::remove_all(root, ec);
+     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
+     return failures == 0 ? 0 : 1;
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -275,6 +275,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <csignal>
+ #include <filesystem>
+ #include <fstream>
+ #include <sstream>
+@@ -1363,7 +1364,8 @@ struct Options {
+     /// --conversation-spill-persist: the tier's folder is `<root>/fp-<model fingerprint>` and its entries survive a restart (a reboot): at
+     /// start those of the current model and settings are adopted and indexed, the folders of other fingerprints are removed.  No time
+     /// limit: an entry goes when the size cap needs room (least recently used first) or when a longer spill of the same conversation
+-    /// replaces it.  Off by default (a per-process folder, removed at the end).
++    /// replaces it.  Off by default (a per-process folder, removed at the end).  A layer split's conversations are kept too (one
++    /// file per stage), and QUIT writes the current and every RAM-parked conversation there first.
+     bool conversation_spill_persist = false;
+     int64_t conversation_spill_mib = -1;
+     bool session_save_reclaim = false;
+@@ -16996,13 +16998,13 @@ int main(int argc, char** argv) {
+         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
+         // RAM tier evicts (its byte budget, its slot count, the RAM gate) or a captured one the RAM floor refuses is written as a
+         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
+-        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A single-stage
+-        // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
+-        // session SAVE / RESTORE's.
++        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A layer split's
++        // conversation is one file per stage.  The file format, its identity and its read limits are the session SAVE / RESTORE's.
++        // --conversation-spill-persist: QUIT writes the current and every RAM-parked conversation there first.
+         strata::core::ConversationSpill spill;
+         std::optional<strata::core::SessionFileIdentity> spill_id;
+         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
+-        if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
++        if (conversations.enabled() && o.conversation_spill_mib != 0) {
+             std::filesystem::path root;
+             if (!o.conversation_spill_dir.empty()) {
+                 root = o.conversation_spill_dir;
+@@ -17047,15 +17049,24 @@ int main(int argc, char** argv) {
+                              spill.persistent() ? (", kept across restarts: " + std::to_string(adopted) + " conversation" +
+                                                    (adopted == 1 ? "" : "s") + " adopted from the last run, " +
+                                                    std::to_string(spill.bytes() >> 20) + " MiB").c_str() : "");
++                if (spill.persistent()) {
++                    // the engine ends only through its stdin (the server's QUIT, or EOF when the server is gone), after the save
++                    // at QUIT: Ctrl+C, a shutdown's SIGTERM to every process and a closed terminal's SIGHUP reach it too
++                    std::signal(SIGINT, SIG_IGN);
++                    std::signal(SIGTERM, SIG_IGN);
++#if defined(SIGHUP)
++                    std::signal(SIGHUP, SIG_IGN);
++#endif
++                }
+             } else {
+                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
+             }
+         }
+         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
+-        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
++        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, the cost rule says it pays -
+         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
+         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
+-            if (!spill.enabled() || !img.stage_images.empty()) return false;
++            if (!spill.enabled()) return false;
+             const int64_t tokens = (int64_t) img.live.ids.size();
+             const uint64_t bytes = (uint64_t) img.bytes();
+             {
+@@ -24933,7 +24944,7 @@ int main(int argc, char** argv) {
+             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
+             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
+             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
+-            if (spill_writer && stages.empty()) {
++            if (spill_writer) {
+                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
+                 int64_t held = 0;
+                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
+@@ -24970,7 +24981,7 @@ int main(int argc, char** argv) {
+                 }   // (the other written ones are freed here: they are on the SSD tier)
+             }
+             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
+-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
++            if (!from_ssd && spill.enabled() && spill.size() > 0) {
+ #ifdef STRATA_WITH_LOOP
+                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
+ #else
+@@ -31641,6 +31652,16 @@ int main(int argc, char** argv) {
+             }
+         }
+         save_profile("exit");   // #477: QUIT, or the server closed stdin
++        if (spill.persistent() && spill_writer) {   // --conversation-spill-persist: every conversation goes to the SSD tier first
++            const auto t0 = Clock::now();
++            park_current(0);
++            while (conversations.evict_oldest()) {}   // (each through the evict sink to the background writer; pinned ones stay)
++            spill_writer->wait_idle();
++            spill_reclaim();
++            std::fprintf(stderr, "strata serve: conversation cache: saved for the next start in %.1f s; on SSD %zu, %llu MiB\n",
++                         std::chrono::duration<double>(Clock::now() - t0).count(), spill.size(),
++                         (unsigned long long) (spill.bytes() >> 20));
++        }
+ #if defined(STRATA_USE_HIP) && defined(__linux__)
+         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
+ #endif
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -976,6 +976,8 @@ def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str |
+             pin["preexec_fn"] = lambda: (say_nice() if say_nice else None, os.nice(nice))[0]
+             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
+                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
++        # --conversation-spill-persist: at QUIT the engine first writes its conversations to the disk (GBs)
++        self.quit_s = 300 if "--conversation-spill-persist" in args else ENGINE_QUIT_WAIT_S
+         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
+         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
+         spawned_at = time.monotonic()
+@@ -3268,7 +3270,7 @@ def close(self):
+                     self.proc.stdin.write("STOP\nQUIT\n")
+                     self.proc.stdin.flush()
+                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
+-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
++                    self.proc.wait(timeout=getattr(self, "quit_s", ENGINE_QUIT_WAIT_S))
+                 except (OSError, ValueError, subprocess.TimeoutExpired):
+                     self.proc.terminate()
+                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)

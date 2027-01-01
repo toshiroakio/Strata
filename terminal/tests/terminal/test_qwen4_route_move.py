@@ -264,6 +264,9 @@ class TheMove(Fixture):
         self.assertTrue(res["moved"], res)
         out = self.read()
         mp = F.main_paths(self.folder, "Compact")
+        # The reader rule (GPU_MIN_VRAM_GB, pinned by test_qwen4_cuda_vision_default.py): the fixture's discrete card holds 24 GB, at or over the
+        # 23 GB line, so the moved section reads pictures on the GPU reader (gpu: True) -- and still keeps the 1024 budget: qwen4_main_vision_tokens
+        # gives any reader the Qwen4 default, a picture the q4-lite engine read at 1024 tokens does not get less on the main route.
         self.assertEqual(out["vision"], {"exe": str(self.reader), "mmproj": str(mp["mmproj"]), "model": str(mp["gguf"]), "gpu": True, "max_tokens": setup.VISION["gpu"]["max_tokens"]})
         self.assertEqual(out["vision"]["max_tokens"], 1024)
         self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")

@@ -1,0 +1,17 @@
+/* Strata Workers card styles (local patch for issue #2857).
+   Uses only upstream --st-* tokens from tokens.css, so the card follows the light/dark theme. */
+.workers-card{margin-top:var(--st-s-4)}
+.workers-head{display:flex;justify-content:space-between;align-items:baseline;gap:var(--st-s-3);margin-bottom:var(--st-s-3)}
+.workers-queue{color:var(--st-ink-muted);font-size:var(--st-fs-sm)}
+.workers-rows{display:flex;flex-direction:column;gap:var(--st-s-2)}
+.worker{display:grid;grid-template-columns:6em 5.5em 8.5em 9.5em 5em minmax(60px,1fr) 11em;align-items:center;gap:var(--st-s-3);padding:var(--st-s-2) var(--st-s-3);border:1px solid var(--st-line-soft);border-radius:var(--st-r-sm);background:var(--st-surface-2);font-size:var(--st-fs-sm)}
+.worker--decoding{border-left:3px solid var(--st-accent)}
+.worker--reading{border-left:3px solid var(--st-warn)}
+.worker--idle{opacity:.6;border-left:3px solid var(--st-line)}
+.worker-name{font-weight:var(--st-fw-medium);color:var(--st-ink)}
+.worker-state{justify-self:start;padding:2px 8px;border-radius:var(--st-r-pill);background:var(--st-line-soft);color:var(--st-ink-soft);font-size:var(--st-fs-xs)}
+.worker-rate,.worker-gen,.worker-elapsed{font-family:var(--st-font-mono);color:var(--st-ink-soft)}
+.worker-fill{display:block;height:6px;border-radius:3px;background:var(--st-line-soft);overflow:hidden}
+.worker-fill i{display:block;height:100%;background:var(--st-accent)}
+.worker-ctx{font-family:var(--st-font-mono);font-size:var(--st-fs-xs);color:var(--st-ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:900px){.worker{grid-template-columns:1fr 1fr;row-gap:var(--st-s-1)}.worker-fill{grid-column:1/-1}}

@@ -661,6 +661,7 @@ class Flags(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 with mock.patch("sys.stderr"):
                     self.parse(*argv)
+        self.assertEqual(self.parse("--effort", "medium").effort, "medium")   # 0.2.38: "medium" is a word the parser accepts for Glimmer (glimmer_family.REASONING_LEVELS); Qwen4's own table does not carry it (qwen4_family.effort_of maps it to None)
         # #11387: --effort medium is parsed for Muse-Glimmer, and refused once Qwen4 family is known
         with self.assertRaises(ValueError) as cm:
             C.settings_from_args(self.parse("--family", FAM, "--effort", "medium"))
