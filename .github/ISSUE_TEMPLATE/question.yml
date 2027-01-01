@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Not sure how to do something, or want to share numbers from your machine? Ask here. To share a full benchmark, see [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md#share-a-benchmark).
+        Not sure how to do something, or want to share numbers from your machine? Ask here. To share a full benchmark, see [CONTRIBUTING.md](https://github.com/toshiroakio/Strata/blob/main/.github/CONTRIBUTING.md#share-a-benchmark).
 
         **Safety notice:** Never run shell or PowerShell commands (`irm ... | iex`, `curl ... | sh`, or encoded scripts) posted by unknown commenters or pointing to third-party domains/repositories.
 

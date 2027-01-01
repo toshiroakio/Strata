@@ -3,6 +3,7 @@ name: Backend compile checks
 # Compile and link every engine backend with a pinned toolchain, without a GPU: nothing is run, so a call into a kernel that only
 # exists for another backend (or an API a toolkit version dropped) fails here instead of on a user's machine.  Hardware runs are separate.
 #   CUDA 12.9 and 13.0   nvidia/cuda devel container   target strata (no MMQ, the default) (CMake preset cuda-compile)
+#   Glimmer CUDA 12.9    nvidia/cuda devel container   target strata-glimmer, sm_70 only   (compile check only; glimmer is not in the release feed yet)
 #   HIP (ROCm 7.2)       rocm/dev container            target strata                      (CMake preset hip-compile)
 #   SYCL (oneAPI 2026.1) ubuntu + Intel's apt repo     target strata of engine/sycl/             (the commands of tools/packaging/build_sycl_linux.sh)
 #   Metal                macOS runner                  target strata                      (engine/metal/; metal-build.yml keeps its own strata build)
@@ -78,6 +79,7 @@ jobs:
           cmake --version | head -1
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -95,6 +97,53 @@ jobs:
       - name: Cache statistics
         run: ccache -s | head -8
 
+  glimmer:
+    # Compiles strata-glimmer (the engine the release feed does not ship yet, so nothing here publishes an artifact)
+    # and builds + runs its host-only placement-solver tests.
+    # Standalone build of engine/src/glimmer — the same path tools/packaging/glimmer/build.py uses for the release
+    # packages.  The standalone CMakeLists enables CUDA itself and sets C++20; the root-only below-sm_75 gate
+    # (cmake/backends/cuda.cmake) does not apply here, so sm_70 needs no STRATA_EXPERIMENTAL_SM60 — the release's
+    # cuda12 package ships sm_70 without it.  A CUDA 12.x toolkit is required: CUDA 13 dropped sm_60 and sm_70.
+    name: Glimmer compile + host tests (CUDA 12 / sm_70)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache python3
+          cmake --version | head -1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-glimmer-cuda12-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/glimmer/**', 'engine/include/**', 'engine/cmake/**') }}
+          restore-keys: ccache-glimmer-cuda12-
+      - name: Configure (standalone, strata-glimmer)
+        run: |
+          nvcc --version | tail -2
+          cmake -S engine/src/glimmer -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=70 \
+            -DCMAKE_CUDA_STANDARD=20 -DCMAKE_CUDA_STANDARD_REQUIRED=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+      - name: Build strata-glimmer and host tests
+        run: cmake --build build --target strata-glimmer glimmer_multigpu_tests glimmer_runtime_flags_tests glimmer_unit_tests --parallel 2
+      - name: Run Glimmer multi-GPU host tests
+        run: ./build/glimmer_multigpu_tests
+      - name: Run Glimmer runtime flag host tests
+        run: MALLOC_CHECK_=3 ./build/glimmer_runtime_flags_tests
+      - name: Run Glimmer CUDA unit-test smoke (skips without a GPU)
+        run: ctest --test-dir build -R glimmer_unit_tests --output-on-failure
+      - name: Check Glimmer unit binary for MMQ symbols
+        run: python3 tools/check_no_mmq.py build/glimmer_unit_tests
+      - name: Cache statistics
+        run: ccache -s | head -8
+
   hip:
     name: HIP ROCm 7.2
     runs-on: ubuntu-24.04
@@ -108,6 +157,7 @@ jobs:
           cmake --version | head -1
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -145,6 +195,7 @@ jobs:
             intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 intel-oneapi-mkl-devel-2026.1=2026.1.0-236
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -175,6 +226,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Tools
         run: brew install ninja ccache
