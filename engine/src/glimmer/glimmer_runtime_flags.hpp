@@ -258,6 +258,10 @@ struct GlimmerRuntimeFlags {
     static constexpr int kMaxGlobalLayers = 13;
     static constexpr int kMinPrefillChunk = 64;
     static constexpr int kMaxPrefillChunk = 8192;
+    // Upper bound for the experimental continuous-batch prefill chunk override. 4096 matches
+    // the largest chunk estimate_prefill_scratch_bytes() models (1664 MiB); larger values would
+    // need a new scratch tier before they could be budgeted honestly.
+    static constexpr int kMaxBatchPrefillChunk = 4096;
     static constexpr int kDefaultKvSplitsT1 = 64;
     static constexpr int kDefaultKvSplitsT16 = 32;
     static constexpr int kDefaultV70Blocks = 240;
@@ -316,6 +320,17 @@ struct GlimmerRuntimeFlags {
     int kv_split_rs_override = -1;        // GLIMMER_KV_SPLIT_RS (-1=auto [ON for SIMT Split-KV], 0=off, 1=on)
     bool sm86_int8_prefill = false;       // GLIMMER_SM86_INT8_PREFILL
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
+    bool batch_radix_read = false;         // GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ
+    // Experimental continuous-batch prefill throughput knobs (default OFF; solo path never affected).
+    // batch_prefill_chunk raises the multi-GPU batch prefill chunk above the 256-token planner
+    // default (0 = off, else clamped to [kMinPrefillChunk, kMaxBatchPrefillChunk]). The placement
+    // plan budgets the same floor so VRAM estimates stay honest; every activation/prefill buffer
+    // is sized by the resolved chunk, so no consumer can observe a different size.
+    // batch_gpu_embed gathers + dequantizes prefill-chunk embeddings on the GPU from the
+    // zero-copy host-mapped table (same kernel the batched decode path already uses) instead of
+    // the scalar CPU dequant + T*H*4 FP32 H2D per chunk. Opt-in because the kernel accumulates
+    // the RMS sum in float rather than the host path's double.
+    bool batch_dflash = false;              // GLIMMER_EXPERIMENTAL_BATCH_DFLASH
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     int vision_gpu_fast_override = -1;    // GLIMMER_VISION_GPU_FAST (-1=auto [ON sm_80+], 0=off, 1=on)
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
@@ -385,6 +400,15 @@ struct GlimmerRuntimeFlags {
         } else if (prefill_chunk > 0) {
             if (prefill_chunk < kMinPrefillChunk) prefill_chunk = kMinPrefillChunk;
             else if (prefill_chunk > kMaxPrefillChunk) prefill_chunk = kMaxPrefillChunk;
+        }
+        // Experimental batch chunk override: 0 stays off; any positive value is clamped into
+        // [kMinPrefillChunk, kMaxBatchPrefillChunk] so engine-side sizing can never see a
+        // chunk below the C64 minimum or above the largest budgeted scratch tier.
+        if (batch_prefill_chunk < 0) {
+            batch_prefill_chunk = 0;
+        } else if (batch_prefill_chunk > 0) {
+            if (batch_prefill_chunk < kMinPrefillChunk) batch_prefill_chunk = kMinPrefillChunk;
+            else if (batch_prefill_chunk > kMaxBatchPrefillChunk) batch_prefill_chunk = kMaxBatchPrefillChunk;
         }
         if (tap_pinned_override < -1 || tap_pinned_override > 1) {
             tap_pinned_override = -1;

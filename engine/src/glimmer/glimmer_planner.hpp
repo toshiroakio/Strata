@@ -17,7 +17,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
+
+#include "glimmer_multigpu.hpp"
 
 namespace strata::glimmer {
 
@@ -203,6 +206,11 @@ inline uint64_t estimate_prefill_scratch_bytes(int prefill_chunk) noexcept {
     if (prefill_chunk <= 1024) return 544ull * kMiB;
     if (prefill_chunk <= 2048) return 928ull * kMiB;
     return 1664ull * kMiB; // 4096-token chunk
+}
+
+// Continuous-batch prefill uses a fixed chunk distinct from the solo prefill planner chunk.
+inline int glimmer_batch_prefill_chunk(int parallel_slots) noexcept {
+    return (parallel_slots >= 16) ? 64 : 256;
 }
 
 // Per-GPU-generation tuning table (strictly separates SM120 BW_BIG/BW_SMALL and SM121 GB10).
@@ -539,6 +547,16 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     // Only drop SWA to Q8_0 when parallel > 32 or VRAM is tight.
     plan.prefill_chunk = (plan.parallel > 1) ? plan.tuning.preferred_batch_chunk
                                              : plan.tuning.default_prefill_chunk;
+    // Experimental batch-chunk floor (req.batch_prefill_chunk_floor, 0 = off). Budget the
+    // chunk the engine will actually run for continuous batch so scratch and SWA-ring VRAM
+    // estimates stay honest. Never shrinks the default; ignored for solo placements.
+    const int batch_floor = (plan.parallel > 1) ? std::max(0, req.batch_prefill_chunk_floor) : 0;
+    // The chunk continuous batch runs at: the planner default raised by the experimental floor.
+    // With floor = 0 this is exactly the historical value, so default plans are bit-identical.
+    const int effective_batch_chunk = (plan.parallel > 1)
+        ? std::max(glimmer_batch_prefill_chunk(plan.parallel), batch_floor)
+        : plan.prefill_chunk;
+    const int placement_scratch_chunk = effective_batch_chunk;
     // On tight discrete cards (<= 13 GiB usable), compact solo prefill chunk to 128 when 256 would spill FFN.
     if (plan.parallel == 1 && !req.is_uma && total_usable_vram <= 13ull * kGiB &&
         plan.prefill_chunk > 128 &&
@@ -559,7 +577,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     };
     plan.swa_ring_tokens = ring_tokens(plan.prefill_chunk);
     const uint64_t swa_fp16_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, GlimmerKvFormat::Fp16);
-    const uint64_t base_scratch_bytes = estimate_prefill_scratch_bytes(plan.prefill_chunk);
+    const uint64_t base_scratch_bytes = estimate_prefill_scratch_bytes(placement_scratch_chunk);
     const uint64_t need_with_fp16_swa = fixed_no_swa_scratch + sum_ffn + swa_fp16_bytes + base_scratch_bytes;
     const bool has_model_weights = (sum_ffn > 0 || sum_non_ffn > 0);
     const bool fp16_swa_has_3gib_global_kv =
@@ -577,23 +595,11 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     if (req.kv_override != GlimmerKvFormat::Auto) {
         plan.global_kv_format = req.kv_override;
     } else {
-        const uint64_t full_need_fp16 =
-            fixed_vram + sum_ffn + estimate_global_kv_bytes(plan.ctx, plan.parallel, GlimmerKvFormat::Fp16);
-        const uint64_t full_need_q80 =
-            fixed_vram + sum_ffn + estimate_global_kv_bytes(plan.ctx, plan.parallel, GlimmerKvFormat::Q8_0);
-        const bool fp16_fits_with_headroom =
-            (plan.parallel < 8) && (total_usable_vram >= full_need_fp16 + 4ull * kGiB);
-        const bool tight_or_long = (plan.ctx >= 131072) || (plan.parallel >= 8) ||
-                                   (total_usable_vram < full_need_q80);
-        if (fp16_fits_with_headroom || (!tight_or_long && total_usable_vram >= full_need_fp16)) {
-            plan.global_kv_format = GlimmerKvFormat::Fp16;
-        } else if (!tight_or_long && total_usable_vram >= full_need_q80) {
-            plan.global_kv_format = GlimmerKvFormat::Q8_0;
-        } else if (plan.tuning.supports_native_nvfp4_kv) {
-            plan.global_kv_format = GlimmerKvFormat::Nvfp4; // Meta QAD-native on Blackwell
-        } else {
-            plan.global_kv_format = GlimmerKvFormat::Q4_1;
-        }
+        // Quality-first default: keep global KV at Q8_0, including long-context
+        // and high-concurrency workloads. More aggressive formats (Q4_1/NVFP4)
+        // require an explicit override; FP16 is also opt-in to keep the default
+        // memory/quality trade-off predictable across GPU architectures.
+        plan.global_kv_format = GlimmerKvFormat::Q8_0;
     }
     plan.global_kv_total_bytes = estimate_global_kv_bytes(plan.ctx, plan.parallel, plan.global_kv_format);
 
@@ -953,7 +959,85 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         }
     }
 
-    plan.note = std::string("arch=") + glimmer_arch_name(plan.arch) +
+    // Four-device planning is separate from the legacy single/dual-GPU cut.
+    // The DP consumes per-layer residency estimates and post-reserve budgets.
+    if (n_gpus > 2) {
+        std::vector<uint64_t> layer_bytes(static_cast<size_t>(kGlimmerLayers), 0ull);
+        const uint64_t swa_per_layer =
+            estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format) /
+            static_cast<uint64_t>(kGlimmerSwaLayers);
+        const uint64_t global_per_resident_layer =
+            (plan.kv_resident_layers > 0)
+                ? (plan.global_kv_vram_bytes / static_cast<uint64_t>(plan.kv_resident_layers))
+                : 0ull;
+        int global_idx = 0;
+        for (int l = 0; l < kGlimmerLayers; ++l) {
+            const uint64_t cpu_b = (ffn_b[l] * static_cast<uint64_t>(plan.cpu_ffn_groups[l])) /
+                                   static_cast<uint64_t>(kGlimmerFfnGroups);
+            uint64_t bytes = non_ffn_b[l] + (ffn_b[l] - cpu_b);
+            if ((l % 4) == 3) {
+                if (global_idx < plan.kv_resident_layers) bytes += global_per_resident_layer;
+                ++global_idx;
+            } else {
+                bytes += swa_per_layer;
+            }
+            layer_bytes[static_cast<size_t>(l)] = bytes;
+        }
+
+        std::array<uint64_t, kGlimmerMaxMultiGpu> usable{};
+        for (int d = 0; d < n_gpus; ++d) usable[static_cast<size_t>(d)] = plan.usable_vram_bytes[d];
+        const uint64_t per_stage_scratch =
+            estimate_prefill_scratch_bytes(placement_scratch_chunk) + plan.tile_deq_pool_bytes;
+        const uint64_t output_weight_bytes =
+            (req.head_and_norms_bytes > 6656ull * sizeof(float))
+                ? (req.head_and_norms_bytes - 6656ull * sizeof(float))
+                : req.head_and_norms_bytes;
+        const int tail_dev = n_gpus - 1;
+        const int draft_candidates = plan.draft_enabled ? n_gpus : 1;
+        long double best_util = std::numeric_limits<long double>::infinity();
+        bool selected_tail_draft = false;
+        std::string placement_error;
+        plan.multi_gpu_partition_valid = false;
+        for (int candidate = 0; candidate < draft_candidates; ++candidate) {
+            std::array<uint64_t, kGlimmerMaxMultiGpu> fixed_bytes{};
+            for (int d = 0; d < n_gpus; ++d) fixed_bytes[static_cast<size_t>(d)] = per_stage_scratch;
+            fixed_bytes[static_cast<size_t>(tail_dev)] += req.head_and_norms_bytes;
+            if (plan.draft_enabled) {
+                // The target LM head is duplicated when DFlash-2 is placed away from the tail GPU.
+                fixed_bytes[static_cast<size_t>(candidate)] +=
+                    req.draft_bytes + (plan.selector_on_host ? 0ull : req.selector_bytes) +
+                    (candidate == tail_dev ? 0ull : output_weight_bytes) +
+                    128ull * kMiB + 512ull * kMiB; // draft workspace + placement safety
+            }
+            GlimmerMultiGpuPartition candidate_partition;
+            std::string candidate_error;
+            if (!plan_glimmer_multi_gpu_partition(
+                    kGlimmerLayers, layer_bytes, usable, fixed_bytes, n_gpus,
+                    candidate_partition, candidate_error)) {
+                placement_error = candidate_error;
+                continue;
+            }
+            const long double util = static_cast<long double>(candidate_partition.max_utilization);
+            const bool candidate_is_tail = plan.draft_enabled && candidate == tail_dev;
+            // Avoid duplicating the target LM head whenever the tail placement fits.
+            // Minimax utilization is only the tie-break/fallback objective among
+            // non-tail candidates when the preferred tail placement is infeasible.
+            if (!plan.multi_gpu_partition_valid ||
+                (candidate_is_tail && !selected_tail_draft) ||
+                (!selected_tail_draft && !candidate_is_tail && util < best_util)) {
+                plan.multi_gpu_partition_valid = true;
+                best_util = util;
+                plan.multi_gpu_partition = candidate_partition;
+                plan.draft_device = plan.draft_enabled ? candidate : tail_dev;
+                selected_tail_draft = candidate_is_tail;
+            }
+        }
+        if (!plan.multi_gpu_partition_valid) {
+            plan.note = "4-GPU placement refused: " + placement_error;
+        }
+    }
+
+    if (plan.multi_gpu_partition_valid) plan.note = std::string("arch=") + glimmer_arch_name(plan.arch) +
                 " swa_kv=" + glimmer_kv_format_name(plan.swa_kv_format) +
                 " global_kv=" + glimmer_kv_format_name(plan.global_kv_format) +
                 " kv_res=" + std::to_string(plan.kv_resident_layers) + "/" + std::to_string(kGlimmerGlobalLayers) +
