@@ -1,6 +1,7 @@
 #pragma once
 // engine/src/glimmer/glimmer_engine.hpp - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU engine
 
+#include "glimmer_admission.hpp"
 #include "glimmer_model.hpp"
 #include <cstdint>
 #include <functional>
@@ -290,6 +291,11 @@ public:
 
     // Run ONE single-stream batched decode step across all currently active slots (1..64) using bucketed CUDA Graphs.
     // Appends emitted token / finish status per active slot into out_steps.
+    // With the opt-in GLIMMER_EXPERIMENTAL_BATCH_DFLASH round active, one call
+    // may append MULTIPLE steps for the same slot (one per committed
+    // speculative token, in order; the last carries finished/finish_reason).
+    // Consumers must process out_steps sequentially per slot. Default (flag
+    // off) behavior is unchanged: exactly one step per active slot.
     bool batch_step(std::vector<BatchSlotStep>& out_steps);
 
     // Cancel and release an active slot cleanly (deferred page release post-sync).
@@ -297,6 +303,16 @@ public:
 
     // Number of currently active batch slots.
     int batch_active_count() const;
+
+    // ---- Slot-fairness admission policy (opt-in; see glimmer_admission.hpp) ----
+    // Set before serving. Defaults (no length cap, no interleaving) keep the
+    // historical synchronous admission path bit-identical.
+    void set_admit_policy(const AdmissionPolicy& policy);
+    // Hook invoked between prefill chunks while interleaving is enabled; the
+    // argument is the slot being admitted. Passing an empty hook disables
+    // yielding. The hook runs on the serving thread inside batch_admit and
+    // typically calls batch_step for the other active slots.
+    void set_admit_yield_hook(AdmitYieldHook hook);
 
     // Run a self-contained C1..CN multi-request benchmark (N identical or distinct prompts in parallel) and return
     // aggregate decode tok/s + per-slot generated tokens (used for C1==C64 parity & C8/C16/C32/C64 speed sweeps).

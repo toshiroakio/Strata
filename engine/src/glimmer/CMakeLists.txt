@@ -9,10 +9,10 @@ if(NOT DEFINED GLIMMER_VERSION OR GLIMMER_VERSION STREQUAL "")
   set(GLIMMER_VERSION "0.1.90")
   if(EXISTS "${_glimmer_engine_root}/CMakeLists.txt")
     file(STRINGS "${_glimmer_engine_root}/CMakeLists.txt" _glimmer_ver_lines
-      REGEX "^project\\(strata VERSION [0-9]+\\.[0-9]+\\.[0-9]+")
+      REGEX "^project\\(strata VERSION [0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?")
     if(_glimmer_ver_lines)
       list(GET _glimmer_ver_lines 0 _glimmer_ver_line)
-      if(_glimmer_ver_line MATCHES "VERSION ([0-9]+\\.[0-9]+\\.[0-9]+)")
+      if(_glimmer_ver_line MATCHES "VERSION ([0-9]+\\.[0-9]+\\.[0-9]+(\\.[0-9]+)?)")
         set(GLIMMER_VERSION "${CMAKE_MATCH_1}")
       endif()
     endif()
@@ -626,6 +626,34 @@ if(STRATA_BUILD_TESTS)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
   add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
+endif()
+
+if(STRATA_BUILD_TESTS)
+  # Host-only unit tests for the contiguous multi-GPU placement solver
+  # (glimmer_multigpu.hpp). No CUDA sources or libraries: plain C++ over the header.
+  add_executable(glimmer_multigpu_tests
+    tests/glimmer_multigpu_tests.cpp
+  )
+  target_include_directories(glimmer_multigpu_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_multigpu_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_multigpu_tests COMMAND glimmer_multigpu_tests)
+endif()
+
+if(STRATA_BUILD_TESTS)
+  # Pure host test for runtime flag defaults/parsing. Keep it independent of CUDA,
+  # so opt-in defaults are checked as part of the backend compile workflow.
+  add_executable(glimmer_runtime_flags_tests
+    ${_glimmer_engine_root}/tests/glimmer_runtime_flags_test.cpp
+  )
+  target_include_directories(glimmer_runtime_flags_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_runtime_flags_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_runtime_flags_tests COMMAND glimmer_runtime_flags_tests)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)

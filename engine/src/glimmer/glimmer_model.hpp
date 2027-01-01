@@ -941,7 +941,7 @@ public:
             std::fprintf(stderr, "[glimmer] layers per card: %s\n", cuts.c_str());
         } else if (split_override > 0 && split_override < cfg.n_layers) {
             split_layer = split_override;
-        } else {
+        } else if (num_gpus == 2) {
             double bw0 = 1.0, bw1 = 1.0;
             cudaDeviceProp p0{}, p1{};
             if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
@@ -953,6 +953,17 @@ public:
             split_layer = std::max(1, std::min(cfg.n_layers - 1, auto_s));
             std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
                          split_layer, cfg.n_layers, bw0, bw1);
+        } else {
+            if (opts.layer_boundaries[0] != 0 ||
+                opts.layer_boundaries[num_gpus] != cfg.n_layers) {
+                throw std::runtime_error("Invalid planner layer boundaries for multi-GPU Glimmer load");
+            }
+            for (int d = 0; d < num_gpus; ++d) {
+                if (opts.layer_boundaries[d + 1] <= opts.layer_boundaries[d]) {
+                    throw std::runtime_error("Planner must assign a non-empty contiguous layer range to every GPU");
+                }
+            }
+            split_layer = opts.layer_boundaries[1];
         }
         const int tail_dev = tp_mode ? 0 : num_gpus - 1;
 
@@ -1032,7 +1043,8 @@ public:
 #endif
 
         if (!draft_gguf.empty()) {
-            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
+            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector,
+                                                          opts.preferred_draft_device);
             if (chosen_draft_dev != tail_dev) {
                 output_weight_draft = load_mat(gm, out_name, chosen_draft_dev, cfg.n_embd, cfg.vocab_size,
                                                true, max_pack_elems, opts.pack_q4k_sm70, opts.tiles70_sm70);
