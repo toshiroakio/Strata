@@ -795,6 +795,23 @@ except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 
+# STRATA_BGEN_PIPELINE (opt-in, default off; strict: only the exact word "1" turns it on): a server-side pipeline of
+# parallel BGEN admissions for a Muse-Glimmer batch engine.  Today the control lines (ctl) are held from sending a BGEN
+# until its BADM, so the engine's stdin never holds more than one BGEN and there is a server-side round-trip bubble
+# between one admission's BADM and the next BGEN.  With the flag the exchange is split: ctl serialises only the short
+# send section (pick_slot -> register the response frame -> write the BGEN line), a BoundedSemaphore caps how many
+# admissions are in flight, and _pump demultiplexes each BGEN's answer (the slot-less PP / RESUME / T / DONE lines up
+# to its `BADM <slot>`, the engine's one terminator that carries a slot id) into a per-slot queue, so the next BGEN can
+# be sent before the first one's BADM is read.  The engine is unchanged and stays single threaded (it still runs one
+# batch_admit at a time, in BGEN order); this only removes the server's bubble and is the infrastructure for a future
+# engine-side scheduler.  Off (the default, and every non-Glimmer / solo / qwen4 engine): every line of every path is
+# exactly as before.  K=1 (STRATA_BGEN_PIPELINE_MAX=1) degenerates to the serialised path.
+BGEN_PIPELINE = os.environ.get("STRATA_BGEN_PIPELINE", "").strip() == "1"
+try:
+    BGEN_PIPELINE_MAX = max(1, min(8, int(os.environ.get("STRATA_BGEN_PIPELINE_MAX") or 2)))
+except ValueError:
+    BGEN_PIPELINE_MAX = 2
+
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
@@ -1642,6 +1659,23 @@ class StrataEngine:
             self._encode_pending = 0                    # prompts currently being rendered/tokenized for this engine (PR #11650)
             self._encode_pending_lock = threading.Lock()
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+        # STRATA_BGEN_PIPELINE (opt-in): the pipelined-admission state of THIS engine process.  Made here (not in the
+        # slot_cv block above) because restart() re-enters __init__ and must hand the new process its own semaphore,
+        # frame table and reply queues; owners of the old process's frames are guarded by their `born` generation and
+        # are woken with None by the old pump's end-of-file.  The gate is hard: Glimmer + batch>1 + the flag, and never
+        # a dsv41 multi-slot engine.  With the gate false (the default) none of this exists and no path reads it.
+        self._bgen_pipeline = bool(BGEN_PIPELINE and self._is_glimmer_engine() and self.batch > 1 and not self.dsv41_multi)
+        if self._bgen_pipeline:
+            self.admit_sem = threading.BoundedSemaphore(min(BGEN_PIPELINE_MAX, self.batch, 8))
+            self.pending_lock = threading.Lock()        # guards the five fields below and _adm_frames / adm_reply
+            self.excl_gate = threading.Condition(self.pending_lock)
+            self.excl_waiting = 0                       # an exclusive command (VRAM / SAVE / image drain) waits or runs: no new admission starts
+            self.inflight = 0                           # BGENs sent whose BADM / ERR _pump has not delivered yet
+            self.control_desync = 0                     # a BADM whose slot did not match the frame being answered: the engine is ended
+            self._adm_frames = collections.deque()      # pending frames in BGEN send order; the head is the one the engine prints now
+            self.adm_reply: dict[int, queue.Queue] = {}  # slot -> the queue _pump fills with that frame's lines (delivered, then closed)
+            self._adm_progress: dict[int, dict] = {}    # slot -> {"progress": (done,total), "reused": n} for /metrics, /slots
+            self.last_line_monotonic = time.monotonic()  # any engine line of any frame or slot: the shared stall-watchdog clock
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
@@ -1698,8 +1732,13 @@ class StrataEngine:
         dsv41_multi = getattr(self, "dsv41_multi", 0) > 1
         dsv41_rids = getattr(self, "_dsv41_rids", {})
         log = getattr(self, "log", None)                # retain this process's log across a restart
+        pipe = bool(getattr(self, "_bgen_pipeline", False))   # STRATA_BGEN_PIPELINE: this process demultiplexes admission frames
+        if pipe:                                        # captured, so the old pump poisons the OLD process's frames after a restart
+            plock, frames, adm_reply, excl = self.pending_lock, self._adm_frames, self.adm_reply, self.excl_gate
         line = None
         for line in proc.stdout:
+            if pipe and self.proc is proc:              # a restart's new pump owns the clock and the frames from here on
+                self.last_line_monotonic = time.monotonic()   # any line of any frame or slot is progress (shared watchdog clock)
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
             if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                 try:
@@ -1751,6 +1790,78 @@ class StrataEngine:
                     continue
                 except (IndexError, ValueError):
                     pass
+            if pipe and self.proc is proc:              # a restart replaced the process: its stale lines go to the old queue, never the new state
+                # STRATA_BGEN_PIPELINE demultiplexer.  BT / BDONE (slot-tagged) were routed to slot_q above; the engine
+                # prints one admission's answer at a time, in BGEN order (single thread, FIFO command queue), so the
+                # slot-less lines of the answer being printed belong to the HEAD of _adm_frames - the frame registered
+                # when that BGEN was sent under ctl.  `BADM <slot>` is the protocol's only terminator carrying a slot
+                # id and must close the head frame; a BADM that does not match means the two sides are out of step and
+                # lines can no longer be told apart, so it is counted, the pending frames are poisoned and the engine is
+                # ended (the next request starts it again).  A frame line with nothing pending is NOT desync - a solo
+                # GEN and the exclusive commands print those on the shared `lines`, exactly as before.
+                fl = line.split()
+                k = fl[0] if fl else ""
+                if k == "BADM":
+                    try:
+                        bslot = int(fl[1])
+                    except (IndexError, ValueError):
+                        bslot = -1
+                    desync = False
+                    with plock:
+                        if frames and frames[0]["slot"] == bslot:
+                            q = adm_reply.pop(bslot, None)
+                            frames.popleft()
+                            self.inflight = max(0, self.inflight - 1)
+                            self._adm_progress.pop(bslot, None)
+                            excl.notify_all()
+                        else:
+                            desync = True
+                            self.control_desync += 1
+                            note = (f"the engine answered slot {bslot} when the frame in flight was "
+                                    f"{[fr['slot'] for fr in frames]}")
+                            self.last_err = f"BGEN pipeline control desync: {note}"
+                            self.silent_note = ("The BGEN pipeline lost step with the engine (" + note +
+                                                "); the server ended the engine, the next request starts it again.")
+                            self.ended = True
+                            for fr in frames:
+                                q0 = adm_reply.pop(fr["slot"], None)
+                                if q0 is not None:
+                                    q0.put(None)
+                            frames.clear()
+                            self.inflight = 0
+                            excl.notify_all()
+                    if desync:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        break                           # publish EOF; the frame owners got their None above
+                    if q is not None:
+                        q.put(line)                     # the frame's owner reads its BADM and returns
+                    continue
+                if k == "ERR":
+                    with plock:
+                        fr = frames.popleft() if frames else None
+                        if fr is not None:              # a refusal closes its own frame; no BADM follows it (#1994 path)
+                            q = adm_reply.pop(fr["slot"], None)
+                            self.inflight = max(0, self.inflight - 1)
+                            self._adm_progress.pop(fr["slot"], None)
+                            excl.notify_all()
+                        else:
+                            q = None
+                    if q is not None:
+                        q.put(line)
+                    else:
+                        lines.put(line)                 # a bare ERR with no frame pending: the shared lines, as before
+                    continue
+                if k in ("PP", "RESUME", "T", "LP", "DONE", "INFO", "BCOK", "YIELDED"):
+                    with plock:
+                        q = adm_reply.get(frames[0]["slot"]) if frames else None
+                    if q is not None:                   # a line of the frame being answered: its slot's owner reads it
+                        q.put(line)
+                        continue
+                lines.put(line)                         # nothing pending: solo GEN, VRAM / SAVE / RESTORE, _drain_control
+                continue
             lines.put(line)
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
             self.ended = True                           # its output closed: it is gone, even before the OS says so
@@ -1768,6 +1879,16 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if pipe:                                        # every frame owner wakes with EngineDied; excl_gate waiters go on
+            with plock:                                 # (captured: this pump poisons THIS process's frames, even post-restart)
+                for fr in frames:
+                    q0 = adm_reply.get(fr["slot"])
+                    if q0 is not None:
+                        q0.put(None)
+                frames.clear()
+                excl.notify_all()
+            if self.proc is proc:
+                self.inflight = 0
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
@@ -2044,12 +2165,26 @@ class StrataEngine:
         if not self.batch or ctl is None or self._ctl_held:
             yield
             return
+        pipe = bool(getattr(self, "_bgen_pipeline", False))
+        if pipe:                       # STRATA_BGEN_PIPELINE: no BADM frame may be open while an exclusive command reads
+            with self.pending_lock:    # the shared lines, and none may start until it is done (invariant 3 of the design)
+                self.excl_waiting += 1
+                while self.inflight > 0 and self.alive():
+                    self.excl_gate.wait(timeout=0.5)
         if not ctl.acquire(timeout=self.CONTROL_WAIT_S):
+            if pipe:
+                with self.pending_lock:
+                    self.excl_waiting -= 1
+                    self.excl_gate.notify_all()
             raise ValueError("a request is still running; try again when it has finished")
         try:
             yield
         finally:
             ctl.release()
+            if pipe:
+                with self.pending_lock:
+                    self.excl_waiting -= 1
+                    self.excl_gate.notify_all()
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         with self._exclusive_control():
@@ -2810,6 +2945,152 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return True
 
+    def _take_pipeline_slot(self, cancel, plen, prompt, arrival=None, send=None):
+        """STRATA_BGEN_PIPELINE: the wait-and-send of one pipelined BGEN admission (Glimmer, batch>1, flag on).
+        Stands in for _take_control on that path.  Instead of holding the control lines until BADM it: waits its turn
+        in the same FIFO (wait_lens / _admit_next), waits the exclusive gate to be open (no VRAM / SAVE / image drain
+        waiting or running), takes one of the K admit_sem permits, then under a SHORT ctl hold re-checks turn and gate,
+        picks a slot, registers the response frame (_pump fills adm_reply[slot] with that BGEN's lines until its
+        `BADM <slot>`), marks the slot busy and writes the BGEN line through `send(slot)` - and lets ctl go, so the
+        next admission is sent while the engine is still reading this one.  The permit is left held for the caller
+        (recorded on `cancel._strata_pipe_sem`): it is released once the frame closes.  Yields None heartbeats every
+        10 s; returns False when cancelled; returns the slot on success.  A restart under the ctl hold gives the old
+        permit back and retries on the new engine's semaphore."""
+        unread = self._unread_tokens(prompt, plen) if prompt is not None else int(plen)
+        entry = [unread, time.monotonic() if arrival is None else arrival, True, prompt, cancel, False]
+        with self.slot_cv:
+            self.waiting += 1
+            self.wait_lens.append(entry)
+            self.arrivals.append(entry[1])
+        born = self.gen
+        held = None                            # the admit_sem permit this request holds, or None
+        beat = time.monotonic()
+
+        def give_up():
+            nonlocal held
+            if held is not None:
+                held.release()
+                held = None
+
+        try:
+            while True:
+                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                if not self.alive() and not getattr(self, "starting", False):
+                    raise EngineDied("the engine stopped while this request waited; it was not sent")
+                if cancel.is_set():
+                    return False
+                with self.slot_cv:
+                    turn = self._admit_next() is entry
+                if not turn:
+                    with self.slot_cv:         # re-read under the lock, then wait only if still not this one's turn
+                        if self._admit_next() is entry:
+                            self.slot_cv.wait(timeout=0.5)
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                with self.excl_gate:           # an exclusive command waiting or running: no new admission starts
+                    while self.excl_waiting > 0:
+                        if cancel.is_set():
+                            return False
+                        if not self.alive() and not getattr(self, "starting", False):
+                            raise EngineDied("the engine stopped while this request waited; it was not sent")
+                        self.excl_gate.wait(timeout=0.5)
+                sem = self.admit_sem
+                if not sem.acquire(timeout=0.5):
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                held = sem
+                if cancel.is_set():
+                    return False
+                with self.ctl:                 # the short send section
+                    if self.gen != born:       # a restart came in: give the old permit back, retry on the new engine
+                        give_up()
+                        born = self.gen
+                        continue
+                    with self.slot_cv:
+                        turn = self._admit_next() is entry
+                        slot = self.pick_slot(prompt) if turn else None
+                        if slot is not None:
+                            self.slot_busy[slot] = True
+                            self.slot_claims.add(slot)
+                    if not turn:
+                        give_up()
+                        with self.slot_cv:
+                            self.slot_cv.notify_all()
+                        continue
+                    if slot is None:           # every slot busy: give the permit and ctl back, wait for one, retry
+                        give_up()
+                        wait_slot = True
+                    else:
+                        wait_slot = False
+                        with self.pending_lock:    # register the frame; an exclusive command arriving closes the gate
+                            if self.excl_waiting > 0:
+                                registered = False
+                            else:
+                                self.adm_reply[slot] = queue.Queue()
+                                self._adm_frames.append({"slot": slot, "born": self.gen, "t0": time.monotonic()})
+                                self.inflight += 1
+                                registered = True
+                        if not registered:
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            give_up()
+                            continue
+                        try:
+                            send(slot)             # writes the BGEN line under wlock; the frame is now open
+                        except BaseException:
+                            with self.pending_lock:
+                                for i, fr in enumerate(self._adm_frames):
+                                    if fr["slot"] == slot:
+                                        del self._adm_frames[i]
+                                        break
+                                self.adm_reply.pop(slot, None)
+                                self.inflight = max(0, self.inflight - 1)
+                                self.excl_gate.notify_all()
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            give_up()
+                            raise
+                if wait_slot:                     # (ctl is already released:) wait for a free slot, then retry
+                    with self.slot_cv:
+                        self.slot_cv.wait(timeout=0.5)
+                    continue
+                with self.slot_cv:
+                    self.ctl_epoch += 1
+                    self.slot_cv.notify_all()
+                cancel._strata_pipe_sem = held  # the caller releases it once the frame closes
+                held = None
+                return slot
+        finally:
+            give_up()
+            with self.slot_cv:
+                self.waiting = max(0, self.waiting - 1)
+                if entry in self.wait_lens:
+                    self.wait_lens.remove(entry)
+                self.slot_cv.notify_all()
+
+    def _pipe_release_sem(self, cancel):
+        """STRATA_BGEN_PIPELINE: gives back the one admit_sem permit this request holds, once.  The permit is recorded
+        on the request's cancel Event (so a restart cannot make it release the NEW engine's semaphore by mistake); the
+        admission path releases it when the frame closes (BADM or ERR) and the finally releases it if the request ends
+        before that.  Idempotent: the second call finds it cleared and does nothing."""
+        sem = getattr(cancel, "_strata_pipe_sem", None)
+        if sem is not None:
+            cancel._strata_pipe_sem = None
+            try:
+                sem.release()
+            except ValueError:                      # already over-released elsewhere: the count is already right
+                pass
+
     def _release_preslot(self, cancel):
         """STRATA_COALESCE_PREFILL: the request that was given a slot ahead of its turn left before using it."""
         slot = getattr(cancel, "_strata_preslot", None)
@@ -3236,6 +3517,112 @@ class StrataEngine:
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                 while True:
+                    if (self._bgen_pipeline and not embeddings and not want_lp and slot is None
+                            and not has_muse_images):
+                        # STRATA_BGEN_PIPELINE: the pipelined admission of a Glimmer batch text request.  The frame is
+                        # registered and the BGEN sent under a short ctl hold (_take_pipeline_slot); ctl is then released
+                        # so the next admission goes out while the engine is still reading this one, and the answer is
+                        # read from the slot's own queue (adm_reply) instead of the shared control lines.  The code below
+                        # this branch is the default path and is untouched.
+                        if holding:                      # give back the control lines _take_control took at the top
+                            self.progress, self.progress_ms = None, 0
+                            self.ctl.release()
+                            holding = False
+                        pf = self.pen_from_key(orig_len, len(prompt))
+                        sr = " slot_read=1" if self.slot_read else ""
+
+                        def pipeline_send(sl, _pf=pf, _sr=sr):
+                            while not sq[sl].empty():
+                                sq[sl].get_nowait()
+                            head = f"BGEN {sl} {left}{leg_keys()}{_pf}{_sr}"
+                            self.slot_live[sl] = {"slot": sl, "request_id": getattr(cancel, "_strata_request_id", None),
+                                                  "state": "reading", "prompt_tokens": len(prompt),
+                                                  "prompt_read": min(len(prompt), slot_read_so_far), "generated": 0,
+                                                  "started": began, "first_token": None}
+                            deadline = getattr(cancel, "_strata_queue_deadline", None)
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            self._last_done = None       # (#879: this admission's DONE decides below)
+                            self.progress, self.progress_ms, self.reused = None, 0, 0
+                            self.prefill_tok_s_mean = None
+                            self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                            if deadline is not None:
+                                cancel._strata_queue_deadline = None
+                            started = getattr(cancel, "_strata_queue_started", None)
+                            if started is not None:
+                                started()
+                            self.slot_held[sl] = []
+                            self.slot_prompt[sl] = list(prompt)
+
+                        def pipe_progress(done, total):
+                            if slot is None:
+                                return
+                            st = self._adm_progress.setdefault(slot, {})
+                            if total is None:
+                                st["reused"] = done
+                            else:
+                                st["progress"] = (done, total)
+                            live_d = self.slot_live[slot] if 0 <= slot < len(self.slot_live) else None
+                            if not isinstance(live_d, dict) or live_d.get("state") != "reading":
+                                return
+                            ptotal = len(prompt) if total is None else total
+                            live_d["prompt_read"] = min(max(0, done), ptotal)
+
+                        while True:                      # refusals (#1994) retry on another slot, as the default path
+                            slot = yield from self._take_pipeline_slot(cancel, len(prompt), prompt=prompt,
+                                                                       arrival=arrival, send=pipeline_send)
+                            if slot is False:
+                                return                   # cancelled before the BGEN went out; nothing to clean up
+                            arrival = None
+                            live = self.slot_live[slot]
+                            adm_from = len(out)
+                            admission_pending, admission_before = True, self.last
+                            phase = "admit"
+                            self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
+                            self._ctl_erred = False
+                            pipe_q = self.adm_reply[slot]
+                            cancel._strata_pipe_q = pipe_q   # the finally's drain finds it even after _pump pops it
+                            try:
+                                for x in self._control(cancel, arrived, on_quiet=None, lines_q=pipe_q,
+                                                       on_progress=pipe_progress):
+                                    while pending:
+                                        t = pending.pop(0)
+                                        out.append(t)
+                                        if not cancel.is_set():
+                                            yield t     # a cancelled admission is read to its BADM, not answered
+                                    if x is None:
+                                        yield None
+                            except ValueError as e:
+                                self._pipe_release_sem(cancel)
+                                if not (self._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
+                                    raise
+                                refused += 1
+                                print(f"[strata] parallel: the engine refused slot {slot} ({e}); trying another slot "
+                                      f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
+                                if refused > self.BGEN_REFUSALS_MAX:
+                                    raise GpuBusy("the engine's batch slots are not free right now; try again in a moment",
+                                              retry_after=5) from e
+                                self.slot_live[slot] = None
+                                self.slot_held[slot] = []
+                                phase = "none"
+                                self._ctl_erred = False
+                                self._park_slot(slot)
+                                slot, slot_read_so_far = None, 0
+                                continue
+                            self._pipe_release_sem(cancel)   # BADM read: the admission is over, the permit goes back
+                            cont = bool(self._ctl_result and self._ctl_result[1])
+                            admission_pending = cont
+                            phase = "slot" if cont else "none"
+                            while pending:
+                                t = pending.pop(0)
+                                out.append(t)
+                                yield t
+                            if not cont and self._done_finish() == "nonfinite":   # #879
+                                raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                            if not cont:
+                                self._raise_if_closed_under(self._done_finish(), cancel)   # #6055
+                            break
+                        break
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
                         # the start of this prompt (its conversation's last turn), else the one used longest ago.
@@ -3418,7 +3805,8 @@ class StrataEngine:
                         continue                            # gave way: again once the shorter request is in
                     break
                 self.progress, self.progress_ms = None, 0
-                self.ctl.release()
+                if holding:                          # STRATA_BGEN_PIPELINE: a pipelined admission gave ctl back already
+                    self.ctl.release()
                 holding = False
                 if not cont:
                     return
@@ -3503,9 +3891,14 @@ class StrataEngine:
                     if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
                         undrained = "DONE"
                 elif phase == "admit":
-                    if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
-                        self._send_for(born, "STOP")
-                    line = self._drain_control("BADM", born=born, lines_q=lines_q)
+                    pipe_q = getattr(cancel, "_strata_pipe_q", None)
+                    if pipe_q is not None:              # STRATA_BGEN_PIPELINE: the open frame lives in the slot's own
+                        line = self._drain_control("BADM", born=born, lines_q=pipe_q)   # queue; no global STOP (the
+                        cancel._strata_pipe_q = None    # engine reads the admission to its BADM and stays in step)
+                    else:
+                        if len(out) == adm_from:        # still reading the prompt (no admission token yet): abort the read
+                            self._send_for(born, "STOP")
+                        line = self._drain_control("BADM", born=born, lines_q=lines_q)
                     if line and line.startswith("BADM "):
                         admission_pending = line.split()[2:3] == ["1"]
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
@@ -3514,6 +3907,7 @@ class StrataEngine:
                         undrained = "BADM"
             except EngineDied:
                 pass
+            self._pipe_release_sem(cancel)              # STRATA_BGEN_PIPELINE: the permit goes back if the frame never closed
             handed = False
             if undrained is not None:
                 # #4451: the engine has not said it is done with this request; whatever it prints later must not be read
@@ -3718,16 +4112,22 @@ class StrataEngine:
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
         now, view = time.time(), []
+        adm_prog = getattr(self, "_adm_progress", {})   # STRATA_BGEN_PIPELINE: per-slot admission progress (K frames run at once)
         for b in range(self.batch):
             r = self.slot_live[b]
             if r is None:
                 view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
                 continue
             ft = r.get("first_token")
-            view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
-                         "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
-                         "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+            row = {"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
+                   "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                   "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
+                   "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None}
+            ap = adm_prog.get(b)
+            if ap:
+                row["admission_progress"] = ap.get("progress")   # (tokens read, total) of this slot's open admission
+                row["admission_reused"] = ap.get("reused")
+            view.append(row)
         return view
 
     def generate_dsv41_multi(self, ids, max_new, sampling, cancel, embeddings=None):
