@@ -385,7 +385,7 @@ endforeach()
 if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the loop adapter entry points
   list(APPEND _kernel_files src/kernels/loop_adapter_stub.cpp)
 endif()
-strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
+strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/ngram/ple_multiroot_reader.cpp src/platform/direct_file.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
@@ -447,7 +447,7 @@ else()
   message(STATUS "Strata SYCL: Wave-3/Wave-4 Xe2 kernels fenced off (STRATA_GEOMETRY=${STRATA_GEOMETRY})")
 endif()
 
-strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/expert_multiroot_source.cpp src/core/remote_experts.cpp
                        src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp
                        src/core/mtp.cpp src/core/conversation_snapshot.cpp src/core/conversation_state.cpp
                        src/core/conversation_memory.cpp   # 0.1.31: the conversation snapshots (#216)
@@ -668,6 +668,13 @@ target_link_libraries(b70_xmx_parity PRIVATE strata_kernels)
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
+  # Host-only PLE multi-root manifest, placement and direct-I/O ticket accounting.
+  add_executable(ple_multiroot_test ${STRATA_ROOT}/src/ngram/ple_multiroot_test.cpp)
+  target_include_directories(ple_multiroot_test PRIVATE ${STRATA_ROOT}/include)
+  target_compile_features(ple_multiroot_test PRIVATE cxx_std_17)
+  target_link_libraries(ple_multiroot_test PRIVATE strata_kernels)
+  add_test(NAME ple_multiroot_test COMMAND ple_multiroot_test)
+  set_tests_properties(ple_multiroot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
   add_executable(kq_group_test src/prefill/kq_group_test.cpp)
