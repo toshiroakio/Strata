@@ -90,6 +90,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/mtp_slim.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/expert_multiroot_manifest.hpp"
 #include "strata/core/foresight_swap.hpp"
 #if defined(STRATA_Q4_LITE)
 #include "strata/core/q4_tier_reset.hpp"
@@ -616,6 +617,7 @@ void dense_take_back();
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
 #include <filesystem>
 #include "strata/core/token_mask.hpp"
 #include <fstream>
@@ -956,6 +958,24 @@ const bool crash_bt_installed = [] {
 }();
 }  // namespace
 #endif
+
+// Shared CUDA/HIP bounded device drain used by conversation parking and exchange.
+// Keep the waiting host bounded: if the device cannot drain, the caller must terminate
+// rather than reclaim memory while GPU work may still be using it.
+bool device_sync_within(int dev, int ms) {
+    struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
+    auto sh = std::make_shared<Shared>();
+    std::thread([sh, dev] {
+        const bool ok = cudaSetDevice(dev) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+        std::lock_guard<std::mutex> lk(sh->mu);
+        sh->done = true;
+        sh->ok = ok;
+        sh->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> lk(sh->mu);
+    sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
+    return sh->done && sh->ok;
+}
 
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 // EXIT (kfd_quiet.hpp), integrated gfx11 under Linux only: SIGTERM / SIGINT / SIGHUP no longer end the process with kernels in flight
@@ -1433,6 +1453,10 @@ struct Options {
     std::string embd_gguf;
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
+    std::string ple_multiroot_manifest;
+    /// Stage B: the independent expert multi-root manifest (--expert-multiroot-manifest,
+    /// STRATA_EXPERT_MULTIROOT=1).  Empty = the single-root expert path, unchanged.
+    std::string expert_multiroot_manifest;
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
@@ -1761,7 +1785,8 @@ struct Options {
     /// --conversation-spill-persist: the tier's folder is `<root>/fp-<model fingerprint>` and its entries survive a restart (a reboot): at
     /// start those of the current model and settings are adopted and indexed, the folders of other fingerprints are removed.  No time
     /// limit: an entry goes when the size cap needs room (least recently used first) or when a longer spill of the same conversation
-    /// replaces it.  Off by default (a per-process folder, removed at the end).
+    /// replaces it.  Off by default (a per-process folder, removed at the end).  A layer split's conversations are kept too (one
+    /// file per stage), and QUIT writes the current and every RAM-parked conversation there first.
     bool conversation_spill_persist = false;
     /// --conversation-spill-idle-s N (with --conversation-spill-persist): after N seconds without a request the live
     /// conversation and then the parked ones the SSD tier lacks are written (one per wait), so a restart finds them; a graceful
@@ -2560,9 +2585,12 @@ MemSample mem_sample() {
 }
 
 // the stage the watchdog names: "<where> <detail>", and the prompt chunk a batched read is in (#251)
-// #1407: the file tier's activity as the OS counts it (Linux: major page faults and bytes read from storage). The #29
-// watchdog treats a growing count as "the step is slow, not stuck": a prompt layer whose experts are re-read from the
-// pack (low RAM, mmap experts) can take minutes while the heartbeat stands still. Zero where unavailable.
+// #1407: the file tier's activity as the OS counts it (Linux: major page faults, and bytes read AND written from
+// storage). The #29 watchdog treats a growing count as "the step is slow, not stuck": a prompt layer whose experts
+// are re-read from the pack (low RAM, mmap experts) can take minutes while the heartbeat stands still.  write_bytes
+// counts too: a park spilling its snapshot to the SSD tier, or the kernel swapping this process's dirty pages out,
+// advances write_bytes while advancing neither majflt nor read_bytes, and ignoring it left a legitimately slow
+// write-bound park to be stopped as "no progress" while it was still making progress. Zero where unavailable.
 static uint64_t file_tier_activity() {
 #if defined(__linux__)
     uint64_t total = 0;
@@ -2582,16 +2610,17 @@ static uint64_t file_tier_activity() {
         while (std::fgets(line, sizeof(line), f) != nullptr) {
             unsigned long long v = 0;
             if (std::sscanf(line, "read_bytes: %llu", &v) == 1) total += v >> 20;   // MiB
+            else if (std::sscanf(line, "write_bytes: %llu", &v) == 1) total += v >> 20;   // MiB
         }
         std::fclose(f);
     }
     return total;
 #elif defined(_WIN32)
     // #1984 #1971: Windows had no measure here, so a prompt waiting on mapped-file page-ins never got the I/O allowance.
-    // Bytes read (MiB) plus page faults / 8 (Windows counts soft faults too; a stuck engine makes almost none).
+    // Bytes read AND written (MiB) plus page faults / 8 (Windows counts soft faults too; a stuck engine makes almost none).
     uint64_t total = 0;
     IO_COUNTERS io{};
-    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += io.ReadTransferCount >> 20;
+    if (GetProcessIoCounters(GetCurrentProcess(), &io)) total += (io.ReadTransferCount + io.WriteTransferCount) >> 20;
     PROCESS_MEMORY_COUNTERS pmc{};
     // >> 3, not >> 6: a host that pages hard reads from the pagefile at ~200 faults a second (#2049: 190/s, one
     // thread waiting on one page at a time), which at >> 6 is 3 a second and never counted as busy
@@ -5077,6 +5106,8 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
+        else if (a == "--ple-multiroot-manifest") o.ple_multiroot_manifest = next("--ple-multiroot-manifest");
+        else if (a == "--expert-multiroot-manifest") o.expert_multiroot_manifest = next("--expert-multiroot-manifest");
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") { o.ple_inflight = std::atoi(next("--ple-inflight")); o.ple_inflight_explicit = true; }
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
@@ -6796,6 +6827,30 @@ int main(int argc, char** argv) {
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
+    }
+    if (!o.ple_multiroot_manifest.empty()) {
+        if (o.ple_io != "direct") {
+            std::fprintf(stderr, "strata generate: --ple-multiroot-manifest requires --ple-io direct\n");
+            return 2;
+        }
+        if (o.ple_gguf.empty()) {
+            std::fprintf(stderr, "strata generate: --ple-multiroot-manifest requires --ple-gguf for PLE metadata\n");
+            return 2;
+        }
+        std::error_code manifest_ec;
+        if (!std::filesystem::is_regular_file(o.ple_multiroot_manifest, manifest_ec)) {
+            std::fprintf(stderr, "strata generate: PLE multi-root manifest is not a regular file: %s\n",
+                         o.ple_multiroot_manifest.c_str());
+            return 2;
+        }
+    }
+    if (!o.expert_multiroot_manifest.empty()) {
+        std::error_code manifest_ec;
+        if (!std::filesystem::is_regular_file(o.expert_multiroot_manifest, manifest_ec)) {
+            std::fprintf(stderr, "strata generate: expert multi-root manifest is not a regular file: %s\n",
+                         o.expert_multiroot_manifest.c_str());
+            return 2;
+        }
     }
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
@@ -8922,6 +8977,8 @@ int main(int argc, char** argv) {
         else
             pio.mode = strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        pio.multiroot = !o.ple_multiroot_manifest.empty();
+        pio.multiroot_manifest = o.ple_multiroot_manifest;
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -8963,7 +9020,7 @@ int main(int argc, char** argv) {
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit && !ple_table.multiroot_active()) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = ::strata::program::RuntimeConfig::value("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
@@ -9098,7 +9155,7 @@ int main(int argc, char** argv) {
         }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
-        if (pio.mode == strata::kernels::PleIo::Direct && ::strata::program::RuntimeConfig::value("STRATA_PLE_PROBE") == nullptr) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !ple_table.multiroot_active() && ::strata::program::RuntimeConfig::value("STRATA_PLE_PROBE") == nullptr) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
             const double rps = ple_direct_rows_per_s(ple_table);
             if (rps >= kSlowRowsPerS)
@@ -13319,6 +13376,22 @@ int main(int argc, char** argv) {
         }
     };
 #endif
+    strata::core::MultiRootExpertSource multi_src;
+    // Stage B: the expert multi-root opt-in.  An explicit --expert-multiroot-manifest wins over the
+    // environment (the resolve_ple_multiroot_options precedent); STRATA_EXPERT_MULTIROOT=1 alone requires
+    // STRATA_EXPERT_MULTIROOT_MANIFEST.  Without either, expert_multiroot_enabled stays false and every
+    // line below is the unchanged single-root path.
+    const auto expert_multiroot_env = strata::core::expert_multiroot::read_environment_options();
+    const bool expert_multiroot_explicit = !o.expert_multiroot_manifest.empty();
+    const bool expert_multiroot_enabled = expert_multiroot_explicit || expert_multiroot_env.enabled;
+    const std::string expert_multiroot_manifest =
+        expert_multiroot_explicit ? o.expert_multiroot_manifest : expert_multiroot_env.manifest_path;
+    if (expert_multiroot_enabled && expert_multiroot_manifest.empty()) {
+        std::fprintf(stderr, "strata generate: %s\n",
+                     expert_multiroot_explicit ? "--expert-multiroot-manifest requires a manifest path"
+                                               : "STRATA_EXPERT_MULTIROOT=1 requires STRATA_EXPERT_MULTIROOT_MANIFEST");
+        return 2;
+    }
     strata::core::ExpertSource* srcp = nullptr;
     // #4846 (owner 11-01): the arena first, and when the RAM is still short after the wait and the give-back, the --mmap-experts source
     // for this run (o.mmap_experts is set here, before anything below sizes the experts' tier from it; nothing was sized for the arena
@@ -13419,6 +13492,24 @@ int main(int argc, char** argv) {
 #endif
     for (bool again = true; again;) {
     again = false;
+    if (expert_multiroot_enabled) {
+        // Stage B: the experts come from the independent multi-root manifest instead of the pack's single
+        // experts.bin.  The store cross-checks the manifest against the layout expert_layout_load() built
+        // from --pack above, so a manifest can only describe the pack that is actually loaded; an explicit
+        // opt-in is never silently downgraded, a failure here ends the run.  This branch runs before the
+        // Q4S and arena/file-tier branches and leaves srcp pointing at the multi-root source; everything
+        // downstream goes through the ExpertSource interface, exactly as the Q4S branch does.
+        std::string multi_err;
+        if (!multi_src.open(expert_multiroot_manifest, g.n_layers, g.n_expert, multi_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", multi_err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: experts via multi-root manifest %s (%zu roots, %zu blobs, %s)\n",
+                     expert_multiroot_manifest.c_str(), multi_src.root_count(), multi_src.blob_count(),
+                     expert_multiroot_explicit ? "--expert-multiroot-manifest" : "STRATA_EXPERT_MULTIROOT=1");
+        srcp = &multi_src;
+        break;
+    }
 #if defined(STRATA_HAVE_Q4S)
     if (strata::kernels::cpu::expert_layout().sk) {
         // Q4S (.strata v1.1/v1.2): map Section 4 directly via OS page cache (no pinned RAM duplicate copy;
@@ -22144,9 +22235,9 @@ int main(int argc, char** argv) {
         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
         // RAM tier evicts (its byte budget, its slot count, the RAM gate) or a captured one the RAM floor refuses is written as a
         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
-        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A single-stage
-        // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
-        // session SAVE / RESTORE's.
+        // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A layer split's
+        // conversation is one file per stage.  The file format, its identity and its read limits are the session SAVE / RESTORE's.
+        // --conversation-spill-persist: QUIT writes the current and every RAM-parked conversation there first.
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
@@ -22154,9 +22245,9 @@ int main(int argc, char** argv) {
         // even when RAM conversation cache budget is 0 so large chats still spill directly to SSD instead of being dropped.
         if ((conversations.enabled() || o.prompt_cache > 0) &&
 #ifdef STRATA_Q4_TP2
-            stages.empty() && !tp2_active && o.conversation_spill_mib != 0) {
+            !tp2_active && o.conversation_spill_mib != 0) {
 #else
-            stages.empty() && o.conversation_spill_mib != 0) {
+            o.conversation_spill_mib != 0) {
 #endif
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
@@ -22203,15 +22294,24 @@ int main(int argc, char** argv) {
                              spill.persistent() ? (", kept across restarts: " + std::to_string(adopted) + " conversation" +
                                                    (adopted == 1 ? "" : "s") + " adopted from the last run, " +
                                                    std::to_string(spill.bytes() >> 20) + " MiB").c_str() : "");
+                if (spill.persistent()) {
+                    // the engine ends only through its stdin (the server's QUIT, or EOF when the server is gone), after the save
+                    // at QUIT: Ctrl+C, a shutdown's SIGTERM to every process and a closed terminal's SIGHUP reach it too
+                    std::signal(SIGINT, SIG_IGN);
+                    std::signal(SIGTERM, SIG_IGN);
+#if defined(SIGHUP)
+                    std::signal(SIGHUP, SIG_IGN);
+#endif
+                }
             } else {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }
         }
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
-        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
+        // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, the cost rule says it pays -
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            if (!spill.enabled() || !img.stage_images.empty()) return false;
+            if (!spill.enabled()) return false;
             const int64_t tokens = (int64_t) img.live.ids.size();
             const uint64_t bytes = (uint64_t) img.bytes();
             {
@@ -22788,7 +22888,13 @@ int main(int argc, char** argv) {
             }
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
-            if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
+            if (segpool != nullptr || ckpt_pool.on()) {
+                if (!device_sync_within(primary_device, 5000)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: GPU did not drain within 5 s before parking; stopping rather than reclaiming live memory\n");
+                    std::fflush(stderr);
+                    std::abort();
+                }
+            }
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
 #if defined(STRATA_Q4_LITE)
@@ -23089,6 +23195,30 @@ int main(int argc, char** argv) {
                     uint64_t settling = 0;
                     if (spill_writer)
                         spill_writer->for_each_held([&](const strata::core::SavedConversation& s) { settling += s.bytes(); });
+                    auto spill_wait_budget = [&]() -> int64_t {
+                        uint64_t held_bytes = 0;
+                        if (spill_writer)
+                            spill_writer->for_each_held([&](const strata::core::SavedConversation& image) {
+                                const uint64_t bytes = image.bytes();
+                                held_bytes = bytes > UINT64_MAX - held_bytes ? UINT64_MAX : held_bytes + bytes;
+                            });
+                        return strata::core::session_phase_limit_s(std::max(settling, held_bytes));
+                    };
+                    auto wait_spill_idle = [&] {
+                        if (!spill_writer) return;
+                        strata::core::progress_at("parking: waiting for the SSD tier writer");
+                        strata::core::progress_allow(spill_wait_budget());
+                        spill_writer->wait_idle();
+                        strata::core::progress_allow(0);
+                    };
+                    auto wait_spill_done = [&]() -> bool {
+                        if (!spill_writer) return false;
+                        strata::core::progress_at("parking: waiting for the SSD tier writer");
+                        strata::core::progress_allow(spill_wait_budget());
+                        const bool done = spill_writer->wait_done();
+                        strata::core::progress_allow(0);
+                        return done;
+                    };
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
 #if defined(STRATA_Q4_LITE)
                         admit, [&] { return older.without(free_ram(mem)); },
@@ -23101,7 +23231,7 @@ int main(int argc, char** argv) {
                             if (spill_writer) {   // (2c: the victim went to the background writer: its memory is back once written)
                                 {
                                     const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
-                                    spill_writer->wait_idle();
+                                    wait_spill_idle();   // (PR #11: the bounded wait beats the watchdog while it waits)
                                 }
                                 spill_reclaim();
                             }
@@ -23117,7 +23247,7 @@ int main(int argc, char** argv) {
                         (uint64_t) conversations.evictable_bytes(), settling,
                         [&]() -> bool {   // one written image at a time, so the gate admits as soon as enough is back
                             const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
-                            if (!spill_writer->wait_done()) return false;
+                            if (!wait_spill_done()) return false;   // (PR #11: the bounded wait beats the watchdog while it waits)
                             spill_reclaim();
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
                             strata::core::release_free_heap();
@@ -23262,7 +23392,11 @@ int main(int argc, char** argv) {
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     const strata::core::OnDevice on(extra_dev(k));
-                    if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
+                    if (!device_sync_within(st->dev, 5000)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: stage %zu GPU did not drain within 5 s before parking; stopping the engine\n", k);
+                        std::fflush(stderr);
+                        std::abort();
+                    }
 #ifdef STRATA_WITH_LOOP
                     const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec, src.loop_key};
 #else
@@ -33343,7 +33477,7 @@ int main(int argc, char** argv) {
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
-            if (spill_writer && stages.empty()) {
+            if (spill_writer) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
@@ -33420,7 +33554,7 @@ int main(int argc, char** argv) {
 #else
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
 #endif
-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+            if (!from_ssd && spill.enabled() && spill.size() > 0) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -33881,10 +34015,10 @@ int main(int argc, char** argv) {
                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
                             use_mtp ? &mtp.kv_state() : nullptr, swap_block_bytes, err)) {
                         // As in park_source, quiesce device work before reclaiming either pool.
-                        const cudaError_t swap_sync = cudaDeviceSynchronize();
-                        if (swap_sync != cudaSuccess) {
-                            std::printf("ERR synchronizing before conversation exchange: %s\n", cudaGetErrorString(swap_sync));
-                            return 1;
+                        if (!device_sync_within(primary_device, 5000)) {
+                            std::fprintf(stderr, "strata serve: GPU did not drain within 5 s before conversation exchange; stopping the engine\n");
+                            std::fflush(stderr);
+                            std::abort();
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         auto admit = [&](uint64_t additional) {
@@ -43114,6 +43248,16 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
+        if (spill.persistent() && spill_writer) {   // --conversation-spill-persist: every conversation goes to the SSD tier first
+            const auto t0 = Clock::now();
+            park_current(0);
+            while (conversations.evict_oldest()) {}   // (each through the evict sink to the background writer; pinned ones stay)
+            spill_writer->wait_idle();
+            spill_reclaim();
+            std::fprintf(stderr, "strata serve: conversation cache: saved for the next start in %.1f s; on SSD %zu, %llu MiB\n",
+                         std::chrono::duration<double>(Clock::now() - t0).count(), spill.size(),
+                         (unsigned long long) (spill.bytes() >> 20));
+        }
         // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
         // for the engine to end.
