@@ -12,7 +12,7 @@ shared by the CPU and the GPU). Strata runs there through the same HIP backend a
 
 ## Quick start
 
-Use the [current release](https://github.com/Niko1221/Strata/releases/latest). You do not need to build ROCm for a packaged install.
+Use the [current release](https://github.com/toshiroakio/Strata/releases/latest). You do not need to build ROCm for a packaged install.
 
 | System | What to install | Engine variant |
 | --- | --- | --- |
@@ -70,7 +70,7 @@ the default is about half of the RAM) and `amd_iommu=off`. Both are host setting
 The engine build needs no llama.cpp checkout.
 
 ```sh
-git clone https://github.com/Niko1221/Strata.git && cd Strata
+git clone https://github.com/toshiroakio/Strata.git && cd Strata
 cmake -S engine -B build-halo -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
   -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
