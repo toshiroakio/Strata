@@ -1045,6 +1045,8 @@ class MacCatalog(unittest.TestCase):
         s, hw = self.hw(128)
         with self.ling32_released(True), self.qwen4_released(False):
             table_128 = s.model_table(hw)
+        # glimmer and deepseek41 carry their own fit rules and reuse size names (UD-Q5_K_XL is both an Unsloth 99 GB set
+        # and a 30B Glimmer build), so they stay out of this name-keyed verdict check like the other special families.
         fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "glimmer", "deepseek41") for x in f["sizes"]}
         from strata_control import mac_fit
         for m, v in fits.items():                       # the 128 GB Mac keeps ~96 GB resident: UD-Q5_K_XL and UD-Q6_K_XL (104 / 115 GB to map) stream, said not refused

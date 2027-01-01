@@ -49,7 +49,7 @@ class TheTerminalMenu(unittest.TestCase):
     def test_the_v100_screenshot(self):
         rows = self.rows(HW_V100_31)
         for (family, model), r in rows.items():
-            if family in ("hy4-flash", "nemochonk"):          # NemoChonk too: its own placement rule (nemochonk_fit.py): Ultra on a 32 GB card is "may run slower"
+            if family in ("hy4-flash", "nemochonk", "glimmer"):          # NemoChonk too: its own placement rule (nemochonk_fit.py): Ultra on a 32 GB card is "may run slower"; Glimmer too (0.2.38): its own placement rule (glimmer_fit.py) -- a build that does not fit the card alone runs hybrid on card + CPU ("may run slower"), BF16 on this 63 GB PC included
                 # Hy4-Flash uses its own rank-cut placement rule (strata_control/hy4_fit.py, pinned by test_hy4_fit.py), which reserves OS/Engram/KV room.
                 self.assertIn((r.verdict, r.words), ((FITS, "fits"), (SLOWER, "may run slower")), (family, model))
                 continue
