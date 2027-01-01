@@ -3326,7 +3326,8 @@ struct GlimmerEngine::Impl {
             const int n_head_l = local_n_head();
             const int n_kv_l = local_n_kv();
             // fork: the opt-in Volta paged split-K path needs the same scratch on sm_70 batch runs.
-            const bool volta_splitk_scratch = paged_batch_active && flags.volta_paged_splitk &&
+            const bool volta_splitk_scratch = (flags.volta_paged_splitk || flags.adaptive_smem_splitk) &&
+                                              paged_batch_active &&
                                               model.num_gpus > 1 && w.sm_major == 7 &&
                                               cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128;
             if (((use_kv_split && cfg.head_dim == 128 && n_kv_l > 0 && n_head_l == 16 * n_kv_l) ||
@@ -9384,7 +9385,8 @@ struct GlimmerEngine::Impl {
     // Core paged forward body for both single-slot prefill and multi-slot decode; layer ownership and activation handoff are resolved per GPU below.
     void forward_paged_body(int B, const int32_t* d_sids, const int32_t* d_spos,
                             LogitMode logit_mode, bool capture_taps, bool is_batched_decode,
-                            int output_row_offset = 0, bool use_stage_pipeline = false) {
+                            int output_row_offset = 0, bool use_stage_pipeline = false,
+                            int max_q_pos_hint = -1) {
         auto& w0 = ws[0];
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
@@ -9766,6 +9768,19 @@ struct GlimmerEngine::Impl {
                         d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
                         B, cfg.n_head, cfg.n_kv, cfg.head_dim,
                         sw_win, swa_cap, attn_scale, w.stream);
+                }
+                if (!paged_v70_ok && flags.adaptive_smem_splitk && model.num_gpus > 1 &&
+                    w.sm_major == 7 && w.kv_part_o != nullptr) {
+                    const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) *
+                                               static_cast<size_t>(cfg.n_head) *
+                                               static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
+                    paged_v70_ok = kernels::launch_gqa_paged_batched_decode_adaptive_smem_splitk(
+                        lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                        w.kv_part_o_floats, part_ml_cap,
+                        d_sids_local, d_spos_local, w.d_page_tables, max_pages_per_slot, 64,
+                        B, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, use_fast_exp2, max_q_pos_hint, w.stream);
                 }
                 if (!paged_v70_ok && flags.volta_paged_splitk && model.num_gpus > 1 &&
                     w.sm_major == 7 && w.kv_part_o != nullptr) {
@@ -10678,6 +10693,13 @@ struct GlimmerEngine::Impl {
                             0, static_cast<size_t>(H) * sizeof(float));
             }
         }
+        // Highest active position of this decode step: feeds the opt-in adaptive
+        // SMEM split-K policy (GLIMMER_EXPERIMENTAL_ADAPTIVE_SMEM_SPLITK). Host-side
+        // values only; no extra D2H sync.
+        int max_q_pos_hint = -1;
+        for (int i = 0; i < B_run; ++i) {
+            if (host_slot_pos[i] > max_q_pos_hint) max_q_pos_hint = host_slot_pos[i];
+        }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             w.d_slot_ids, host_slot_ids, static_cast<size_t>(B_exec) * sizeof(int32_t),
@@ -10748,7 +10770,7 @@ struct GlimmerEngine::Impl {
                         stage_plan.microbatch_rows,
                         w.d_slot_ids + row0, w.d_slot_pos + row0,
                         lm, false, /*is_batched_decode=*/true, row0,
-                        /*use_stage_pipeline=*/true);
+                        /*use_stage_pipeline=*/true, max_q_pos_hint);
                     if (mb + 1 < stage_plan.microbatch_count) {
                         int pending_handoffs = 0;
                         for (int edge = 0; edge < 3; ++edge) {
@@ -10773,7 +10795,8 @@ struct GlimmerEngine::Impl {
             if (gpu_emb) {
                 gather_embed_gpu(w, w.d_tok_ids, w.res, B_exec, /*rms_norm=*/true);
             }
-            forward_paged_body(B_exec, w.d_slot_ids, w.d_slot_pos, lm, false, /*is_batched_decode=*/true);
+            forward_paged_body(B_exec, w.d_slot_ids, w.d_slot_pos, lm, false, /*is_batched_decode=*/true,
+                               /*output_row_offset=*/0, /*use_stage_pipeline=*/false, max_q_pos_hint);
         };
         if (stage_pipeline) {
             run_body();

@@ -4802,6 +4802,192 @@ static void test_volta_paged_splitk_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_volta_paged_splitk_parity (sm_70, FP16/Q8_0, global/SWA, empty splits, gate)\n");
 }
 
+// Parity for the opt-in SMEM-reusing adaptive split-K path
+// (k_gqa16_paged_batched_decode_splitk + launch_gqa_split_reduce) against the
+// scalar production kernel k_gqa16_paged_batched_decode:
+//   - page-table holes (slot 0, pages 2 and 6) must match the scalar skip,
+//   - SWA ring wrap (positions past sw_win) and the fused attn_gate sigmoid,
+//   - inactive slots (slot<0/pos<0): exact zeros,
+//   - short contexts where the policy picks splits<=1: the launcher must reject
+//     so the caller stays on the non-split kernel.
+// The split-K reduce order differs from the scalar path, so the bound matches
+// the Volta scalar split-K parity test.
+static void test_adaptive_smem_splitk_parity(const cudaDeviceProp& prop) {
+    if (prop.major != 7) {
+        std::printf("[SKIP] test_adaptive_smem_splitk_parity (requires sm_70/75, got sm_%d%d)\n",
+                    prop.major, prop.minor);
+        return;
+    }
+    constexpr int B = 1, n_head = 32, n_kv = 2, head_dim = 128;
+    constexpr int page_size = 64, max_pages = 64, physical_rows = B * max_pages * page_size;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    SplitMix64 rng(0x4D3A0F1ULL);
+    std::vector<int32_t> h_sids = {0, -1, -1, -1, -1, -1, -1, -1};
+    // Position 4095 -> 4096-token global context -> policy picks
+    // ceil(4096/2048)=2... capped by the CTA budget (128/(2*1)=64) -> 2 splits.
+    // SWA rows use their own window instead of the position.
+    std::vector<int32_t> h_spos = {4095, -1, -1, -1, -1, -1, -1, -1};
+    std::vector<int32_t> h_pt(B * max_pages);
+    for (int s = 0; s < B; ++s) {
+        for (int p = 0; p < max_pages; ++p) h_pt[s * max_pages + p] = s * max_pages + p;
+    }
+    h_pt[0 * max_pages + 2] = -1; // page-table holes on slot 0
+    h_pt[0 * max_pages + 6] = -1;
+    DeviceBuf<int32_t> d_sids(B), d_spos(B), d_pt(B * max_pages);
+    d_sids.upload(h_sids); d_spos.upload(h_spos); d_pt.upload(h_pt);
+
+    const size_t q_count = static_cast<size_t>(B) * n_head * head_dim;
+    std::vector<float> h_q(q_count), h_gate(q_count);
+    for (float& x : h_q) x = rng.uniform(-0.6f, 0.6f);
+    for (float& x : h_gate) x = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_q(q_count), d_gate(q_count), d_ref(q_count), d_got(q_count);
+    d_q.upload(h_q); d_gate.upload(h_gate);
+
+    const size_t kv_elems = static_cast<size_t>(physical_rows) * n_kv * head_dim;
+    std::vector<float> h_k(kv_elems), h_v(kv_elems);
+    for (float& x : h_k) x = rng.uniform(-0.5f, 0.5f);
+    for (float& x : h_v) x = rng.uniform(-0.5f, 0.5f);
+
+    for (kern::KvCacheFmt fmt : {kern::KvCacheFmt::Fp16, kern::KvCacheFmt::Q8_0}) {
+        const size_t stride = (fmt == kern::KvCacheFmt::Fp16)
+            ? static_cast<size_t>(n_kv * head_dim * sizeof(__half))
+            : static_cast<size_t>(kern::kv8_stride(n_kv, head_dim));
+        std::vector<uint8_t> h_ck(static_cast<size_t>(physical_rows) * stride, 0);
+        std::vector<uint8_t> h_cv(static_cast<size_t>(physical_rows) * stride, 0);
+        if (fmt == kern::KvCacheFmt::Fp16) {
+            for (size_t i = 0; i < kv_elems; ++i) {
+                const __half hk = __float2half_rn(h_k[i]), hv = __float2half_rn(h_v[i]);
+                std::memcpy(h_ck.data() + i * sizeof(__half), &hk, sizeof(__half));
+                std::memcpy(h_cv.data() + i * sizeof(__half), &hv, sizeof(__half));
+            }
+        } else {
+            const size_t row_values = static_cast<size_t>(n_kv * head_dim);
+            for (int row = 0; row < physical_rows; ++row) {
+                for (int group = 0; group < static_cast<int>(row_values / 32); ++group) {
+                    float max_k = 0.0f, max_v = 0.0f;
+                    const size_t base = static_cast<size_t>(row) * row_values + static_cast<size_t>(group) * 32;
+                    for (int j = 0; j < 32; ++j) {
+                        max_k = std::max(max_k, std::fabs(h_k[base + j]));
+                        max_v = std::max(max_v, std::fabs(h_v[base + j]));
+                    }
+                    const __half hk_scale = __float2half_rn(max_k / 127.0f);
+                    const __half hv_scale = __float2half_rn(max_v / 127.0f);
+                    const float sk = __half2float(hk_scale), sv = __half2float(hv_scale);
+                    const size_t row_off = static_cast<size_t>(row) * stride;
+                    std::memcpy(h_ck.data() + row_off + row_values + static_cast<size_t>(group) * 2,
+                                &hk_scale, sizeof(__half));
+                    std::memcpy(h_cv.data() + row_off + row_values + static_cast<size_t>(group) * 2,
+                                &hv_scale, sizeof(__half));
+                    for (int j = 0; j < 32; ++j) {
+                        const float qk = (sk > 0.0f) ? std::round(h_k[base + j] / sk) : 0.0f;
+                        const float qv = (sv > 0.0f) ? std::round(h_v[base + j] / sv) : 0.0f;
+                        h_ck[row_off + static_cast<size_t>(group) * 32 + j] =
+                            static_cast<uint8_t>(static_cast<int8_t>(std::clamp(qk, -127.0f, 127.0f)));
+                        h_cv[row_off + static_cast<size_t>(group) * 32 + j] =
+                            static_cast<uint8_t>(static_cast<int8_t>(std::clamp(qv, -127.0f, 127.0f)));
+                    }
+                }
+            }
+        }
+        DeviceBuf<uint8_t> d_ck(h_ck.size()), d_cv(h_cv.size());
+        d_ck.upload(h_ck); d_cv.upload(h_cv);
+        // Global: 4096-token context -> splits=2.
+        const int max_q_pos = 4095;
+        const int splits = adaptive_smem_splitk_splits(B, n_kv, false, 0, max_q_pos);
+        CHECK_TRUE(splits > 1, "adaptive policy must pick splits>1 for a 4096-token context");
+        const size_t n_ml = static_cast<size_t>(B) * n_head * static_cast<size_t>(splits);
+        DeviceBuf<float> d_po(n_ml * head_dim), d_pm(n_ml), d_pl(n_ml);
+        {
+            d_ref.poison_nan(); d_got.poison_nan();
+            kern::launch_gqa_paged_batched_decode(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_ref.ptr,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, 0, 0, scale, false, nullptr);
+            const bool launched = kern::launch_gqa_paged_batched_decode_adaptive_smem_splitk(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_got.ptr,
+                d_po.ptr, d_pm.ptr, d_pl.ptr, n_ml * head_dim, n_ml,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, 0, 0, scale, false, max_q_pos, nullptr);
+            CHECK_TRUE(launched, "adaptive SMEM split-K global launch rejected");
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto ref = d_ref.download();
+            const auto got = d_got.download();
+            double max_diff = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHECK_TRUE(std::isfinite(got[i]), "adaptive SMEM split-K produced non-finite output");
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(ref[i]) - got[i]));
+            }
+            CHECK_TRUE(max_diff <= (fmt == kern::KvCacheFmt::Fp16 ? 2e-4 : 8e-4),
+                       "adaptive SMEM split-K global parity diff=" + std::to_string(max_diff));
+        }
+        // SWA: window 4096 bounded by sw_win regardless of the position hint.
+        {
+            const int sw_win = 4096, swa_cap = 8192;
+            const int swa_splits = adaptive_smem_splitk_splits(B, n_kv, true, sw_win, max_q_pos);
+            CHECK_TRUE(swa_splits > 1, "adaptive policy must split SWA windows too");
+            const size_t swa_ml = static_cast<size_t>(B) * n_head * static_cast<size_t>(swa_splits);
+            DeviceBuf<float> d_spo(swa_ml * head_dim), d_spm(swa_ml), d_spl(swa_ml);
+            d_ref.poison_nan(); d_got.poison_nan();
+            kern::launch_gqa_paged_batched_decode(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_ref.ptr,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, false, nullptr);
+            const bool launched = kern::launch_gqa_paged_batched_decode_adaptive_smem_splitk(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_got.ptr,
+                d_spo.ptr, d_spm.ptr, d_spl.ptr, swa_ml * head_dim, swa_ml,
+                d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, false, max_q_pos, nullptr);
+            CHECK_TRUE(launched, "adaptive SMEM split-K SWA launch rejected");
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto ref = d_ref.download();
+            const auto got = d_got.download();
+            double max_diff = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHECK_TRUE(std::isfinite(got[i]), "adaptive SMEM split-K SWA produced non-finite output");
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(ref[i]) - got[i]));
+            }
+            CHECK_TRUE(max_diff <= (fmt == kern::KvCacheFmt::Fp16 ? 2e-4 : 8e-4),
+                       "adaptive SMEM split-K SWA parity diff=" + std::to_string(max_diff));
+        }
+        // Inactive slots: exact zeros.
+        {
+            std::vector<int32_t> h_sids_off = h_sids;
+            h_sids_off[0] = -1;
+            DeviceBuf<int32_t> d_sids_off(B);
+            d_sids_off.upload(h_sids_off);
+            d_got.poison_nan();
+            const bool launched = kern::launch_gqa_paged_batched_decode_adaptive_smem_splitk(
+                fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_got.ptr,
+                d_po.ptr, d_pm.ptr, d_pl.ptr, n_ml * head_dim, n_ml,
+                d_sids_off.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+                B, n_head, n_kv, head_dim, 0, 0, scale, false, max_q_pos, nullptr);
+            CHECK_TRUE(launched, "adaptive SMEM split-K inactive-slot launch rejected");
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_got.download();
+            for (size_t i = 0; i < got.size(); ++i) {
+                CHECK_TRUE(got[i] == 0.0f, "inactive slot output must be zero");
+            }
+        }
+        // Short context: the policy picks splits<=1 and the launcher must reject,
+        // leaving the caller on the non-split SMEM kernel.
+        const int short_splits = adaptive_smem_splitk_splits(B, n_kv, false, 0, 50);
+        CHECK_TRUE(short_splits <= 1, "short context must not pick extra splits");
+        const size_t n_ml_short = static_cast<size_t>(B) * n_head *
+                                  static_cast<size_t>(std::max(1, short_splits));
+        DeviceBuf<float> d_po2(n_ml_short * head_dim), d_pm2(n_ml_short), d_pl2(n_ml_short);
+        const bool short_launched = kern::launch_gqa_paged_batched_decode_adaptive_smem_splitk(
+            fmt, d_q.ptr, d_ck.ptr, d_cv.ptr, d_gate.ptr, d_got.ptr,
+            d_po2.ptr, d_pm2.ptr, d_pl2.ptr, n_ml_short * head_dim, n_ml_short,
+            d_sids.ptr, d_spos.ptr, d_pt.ptr, max_pages, page_size,
+            B, n_head, n_kv, head_dim, 0, 0, scale, false, 50, nullptr);
+        CHECK_TRUE(!short_launched, "short-context adaptive launch must reject (splits<=1)");
+    }
+    std::printf("[PASS] test_adaptive_smem_splitk_parity (sm_70, FP16/Q8_0, global/SWA, page holes, gate, inactive, short-context reject)\n");
+}
+
 // Boundary parity for the opt-in paged WMMA prefill kernel (k_paged_prefill_attention70)
 // against the scalar production kernel (k_gqa16_paged_batched_decode):
 //   - page boundaries: positions 63/64/65, 127/128, 191/192 with page_size 64,
@@ -5653,6 +5839,7 @@ int main(int argc, char** argv) {
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_volta_paged_splitk_parity", [&]() { test_volta_paged_splitk_parity(prop); });
+        run_if("test_adaptive_smem_splitk_parity", [&]() { test_adaptive_smem_splitk_parity(prop); });
         run_if("test_paged_prefill70_parity", [&]() { test_paged_prefill70_parity(prop); });
         run_if("test_stage_pipeline_p2p_event_order", [&]() { test_stage_pipeline_p2p_event_order(); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });

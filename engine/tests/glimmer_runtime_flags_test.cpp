@@ -1,5 +1,6 @@
 #undef NDEBUG
 
+#include "glimmer_adaptive_splitk.hpp"
 #include "glimmer_admission.hpp"
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_runtime_flags.hpp"
@@ -216,6 +217,7 @@ void test_defaults() {
     CHECK(!f.batch_sync_consolidate);
     CHECK(!f.batch_radix_read);
     CHECK(!f.volta_paged_splitk);
+    CHECK(!f.adaptive_smem_splitk);
     CHECK(!f.paged_prefill70);
     CHECK(!f.stage_pipeline);
     CHECK(!f.stage_graphs);
@@ -268,6 +270,7 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
         {"GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ", "ON"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "ON"},
+        {"GLIMMER_EXPERIMENTAL_ADAPTIVE_SMEM_SPLITK", "ON"},
         {"GLIMMER_EXPERIMENTAL_PAGED_PREFILL70", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "ON"},
         {"GLIMMER_EXPERIMENTAL_STAGE_GRAPHS", "ON"},
@@ -316,6 +319,7 @@ void test_all_env_vars_parsed() {
     CHECK(f.batch_sync_consolidate);
     CHECK(f.batch_radix_read);
     CHECK(f.volta_paged_splitk);
+    CHECK(f.adaptive_smem_splitk);
     CHECK(f.paged_prefill70);
     CHECK(f.stage_pipeline);
     CHECK(f.stage_graphs);
@@ -345,6 +349,7 @@ void test_bad_bool_words_and_vision_modes() {
         {"NCXV_THREADS", "0"},
         {"GLIMMER_VISION_GPU_FAST", "false"},
         {"GLIMMER_EXPERIMENTAL_VOLTA_PAGED_SPLITK", "false"},
+        {"GLIMMER_EXPERIMENTAL_ADAPTIVE_SMEM_SPLITK", "false"},
         {"GLIMMER_EXPERIMENTAL_BATCH_RADIX_READ", "false"},
         {"GLIMMER_EXPERIMENTAL_STAGE_PIPELINE", "false"},
         // Int-typed override: a bool word must fall back to 0 (off), never atoi garbage.
@@ -1263,6 +1268,76 @@ void test_dflash_batch_eligibility_gate() {
     }
 }
 
+// Boundary tests for the opt-in adaptive SMEM split-K policy
+// (glimmer_adaptive_splitk.hpp): context length, batch size, SWA window cap,
+// CTA budget and the scratch ceiling must all behave at their edges.
+static void test_adaptive_smem_splitk_policy() {
+    using strata::glimmer::AdaptiveSmemSplitkPolicy;
+    using strata::glimmer::adaptive_smem_splitk_splits;
+    // Invalid launches reject (return 1; the launcher treats <=1 as "stay on the
+    // non-split kernel").
+    CHECK(adaptive_smem_splitk_splits(0, 2, false, 0, 1000) == 1);
+    CHECK(adaptive_smem_splitk_splits(-1, 2, false, 0, 1000) == 1);
+    CHECK(adaptive_smem_splitk_splits(1, 0, false, 0, 1000) == 1);
+    CHECK(adaptive_smem_splitk_splits(1, -3, false, 0, 1000) == 1);
+
+    // Short global contexts stay unsplit (launcher falls back).
+    CHECK(adaptive_smem_splitk_splits(1, 2, false, 0, 50) == 1);
+    CHECK(adaptive_smem_splitk_splits(8, 2, false, 0, 50) == 1);
+    // Exactly one target-token block: still 1 split (no pointless partials).
+    CHECK(adaptive_smem_splitk_splits(1, 2, false, 0,
+          AdaptiveSmemSplitkPolicy::kTargetTokensPerSplit - 1) == 1);
+    // Two blocks: 2 splits.
+    CHECK(adaptive_smem_splitk_splits(1, 2, false, 0,
+          AdaptiveSmemSplitkPolicy::kTargetTokensPerSplit) == 2);
+    // 65k context (pos 65535 -> ctx 65536), B=1: ceil(65536/2048)=32 splits,
+    // CTA budget 128/(2*1)=64 does not bind. Exact value so a policy retune
+    // is caught.
+    {
+        const int s = adaptive_smem_splitk_splits(1, 2, false, 0, 65535);
+        CHECK(s == 32);
+    }
+    // CTA budget caps large batches: 8 rows * 2 kv heads = 16 CTAs per split,
+    // budget 128 -> at most 8 splits even for a 1M context.
+    CHECK(adaptive_smem_splitk_splits(8, 2, false, 0, 1048575) == 8);
+    // 16 rows: budget 128/(2*16)=4.
+    CHECK(adaptive_smem_splitk_splits(16, 2, false, 0, 1048575) == 4);
+    // Unknown context (hint -1) on a small batch: CTA budget only, capped by
+    // kMaxSplits.
+    CHECK(adaptive_smem_splitk_splits(1, 2, false, 0, -1) == 64);
+    CHECK(adaptive_smem_splitk_splits(8, 2, false, 0, -1) == 8);
+
+    // SWA layers use the window, never the position hint: a huge hint with a
+    // small window must not create splits.
+    CHECK(adaptive_smem_splitk_splits(1, 2, true, 64, 1048575) == 1);
+    // Window of exactly one target block: 1 split.
+    CHECK(adaptive_smem_splitk_splits(1, 2, true,
+          AdaptiveSmemSplitkPolicy::kTargetTokensPerSplit, 1048575) == 1);
+    // Window of two blocks: 2 splits, CTA-budgeted for the batch.
+    CHECK(adaptive_smem_splitk_splits(1, 2, true,
+          AdaptiveSmemSplitkPolicy::kTargetTokensPerSplit + 1, 1048575) == 2);
+    CHECK(adaptive_smem_splitk_splits(8, 2, true, 1048575, 1048575) == 8);
+    // Unknown window (sw_win <= 0) on an SWA layer: no length term, CTA budget.
+    CHECK(adaptive_smem_splitk_splits(1, 2, true, 0, 1048575) == 64);
+
+    // Monotonicity in context length for a fixed batch: more context never
+    // reduces the split count (up to the caps).
+    int prev = 1;
+    for (int pos = 0; pos <= 262144; pos += 1024) {
+        const int s = adaptive_smem_splitk_splits(4, 2, false, 0, pos);
+        CHECK(s >= 1 && s <= AdaptiveSmemSplitkPolicy::kMaxSplits);
+        CHECK(s >= prev);
+        prev = s;
+    }
+    // Scratch ceiling: splits never exceed kMaxKvSplits for any input.
+    for (int B : {1, 2, 4, 8}) {
+        for (int pos : {-1, 0, 4095, 65535, 1048575}) {
+            const int s = adaptive_smem_splitk_splits(B, 2, false, 0, pos);
+            CHECK(s >= 1 && s <= AdaptiveSmemSplitkPolicy::kMaxSplits);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1302,6 +1377,7 @@ int main() {
     bad += run("dflash_batch_acceptance_reject", test_dflash_batch_acceptance_reject);
     bad += run("dflash_batch_slot_cleanup_balance", test_dflash_batch_slot_cleanup_balance);
     bad += run("dflash_batch_eligibility_gate", test_dflash_batch_eligibility_gate);
+    bad += run("adaptive_smem_splitk_policy", test_adaptive_smem_splitk_policy);
     if (bad != 0 || g_total_failures != 0) {
         std::fprintf(stderr,
                      "glimmer_runtime_flags_test FAILED: %d check failure(s) in %d test(s)\n",
