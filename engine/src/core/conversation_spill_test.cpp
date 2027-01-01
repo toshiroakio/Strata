@@ -30,6 +30,11 @@ void check(bool ok, const char* what) {
 }
 constexpr uint64_t GiB = uint64_t(1) << 30;
 void touch(const fs::path& p) { std::ofstream(p) << "x"; }
+std::string session_magic(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    char b[4];
+    return in.read(b, sizeof b) ? std::string(b, sizeof b) : std::string();
+}
 }  // namespace
 
 int main() {
@@ -194,6 +199,8 @@ int main() {
             check(s.open(proot, cap, e, &cleaned, &A, &adopted) && s.persistent() && adopted == 0 && cleaned == 1, "persist: model A's start removes B's folder");
             check(!fs::exists(proot / spill_detail::persist_name(B.model)) && s.dir().filename() == spill_detail::persist_name(A.model), "persist: B's folder gone, A's is fp-<hex>");
             check(s.put(img({1, 2, 3, 4}, 7), A, e) && s.put(img({10, 11}, 8), A, e) && s.put(img({20, 21}, 9), A, e) && s.size() == 3, "persist: three entries written");
+            const fs::path legacy_meta = fs::path(s.entry(0).file).replace_extension(".meta");
+            check(session_magic(legacy_meta) == "SPM1", "legacy SPM1 index is still emitted for a non-loop entry");
             ConversationSpill other;   // a second live engine of the same model: falls back to its own per-process folder
             check(other.open(proot, cap, e, nullptr, &A, &adopted) && !other.persistent() && adopted == 0 && other.dir() != s.dir(), "persist: a second engine of the model gets its own folder");
             other.close();
@@ -326,6 +333,30 @@ int main() {
             check(t.open(proot, cap, e, nullptr, &A, &adopted) && adopted == 1 && !fs::exists(f0), "damage: a cut index file drops its entry");
         }
         fs::remove_all(proot, ec);
+#ifdef STRATA_WITH_LOOP
+        {   // SPM2 remains readable for a single-stage Loop entry.
+            const fs::path loop_root = root / "loop-format";
+            const SessionFileIdentity loop_id{0x3311, 0x4411};
+            SavedConversation loop_img;
+            loop_img.live.ids = {42, 43};
+            loop_img.live.gdn.assign(1 << 16, 0x5a);
+            loop_img.cvec = true;
+            loop_img.loop_key = 0xabcddcbaULL;
+            std::string loop_error;
+            size_t adopted_loop = 0;
+            ConversationSpill writer;
+            check(writer.open(loop_root, 16 << 20, loop_error, nullptr, &loop_id, &adopted_loop) &&
+                  writer.put(loop_img, loop_id, loop_error), "SPM2: write a single-stage Loop entry");
+            const fs::path meta = fs::path(writer.entry(0).file).replace_extension(".meta");
+            check(session_magic(meta) == "SPM2", "SPM2: the old single-stage Loop index marker is preserved");
+            writer.close();
+            ConversationSpill reader;
+            check(reader.open(loop_root, 16 << 20, loop_error, nullptr, &loop_id, &adopted_loop) && adopted_loop == 1,
+                  "SPM2: the previous Loop index is adopted after restart");
+            reader.close();
+            fs::remove_all(loop_root, ec);
+        }
+#endif
     }
     fs::remove_all(root, ec);
     {
@@ -653,6 +684,157 @@ int main() {
             check(conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7}, {}, false).first == 0, "other steering: none");
         }
         sp.close();
+    }
+    {   // a layer split's conversation (one file per stage), in a per-process folder and in the persistent one
+        auto split_img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.gdn.assign(1 << 16, fill);
+            s.cvec = true;
+            ConversationCheckpoint c;
+            c.ids = {ids[0]};
+            s.checkpoints.push_back(c);
+            SavedConversation stage = s;
+            stage.live.gdn.assign(1 << 16, (uint8_t) (fill + 1));
+            s.stage_images.push_back(stage);
+            return s;
+        };
+        const SessionFileIdentity id{11, 22}, other{11, 23};
+        {   // the persistent index has a hard bound on the number of stage files
+            ConversationSpill too_many;
+            std::string limit_error;
+            SavedConversation many;
+            many.live.ids = {1};
+            many.stage_images.resize(64);
+            check(too_many.open(root / "split-too-many", 128 << 20, limit_error) &&
+                  !too_many.put(many, id, limit_error) && limit_error.find("too many") != std::string::npos && too_many.size() == 0,
+                  "more than 64 stage files are rejected before writing");
+        }
+        {   // A second-stage publish failure must remove the first published file and the failed stage's temporary file.
+            int rename_attempts = 0;
+            SessionWriteOptions write_options;
+            write_options.durable = false;
+            write_options.fault = [&](const char* step) {
+                if (std::strcmp(step, "rename") == 0 && ++rename_attempts == 2) return EIO;
+                return 0;
+            };
+            ConversationSpill partial(std::move(write_options));
+            const fs::path partial_root = root / "split-partial-write";
+            std::string partial_error;
+            check(partial.open(partial_root, 64 << 20, partial_error), "partial stage write: open");
+            const fs::path partial_dir = partial.dir();
+            const bool put_ok = partial.put(split_img({4, 5, 6}, 0x31), id, partial_error);
+            check(!put_ok && rename_attempts == 2, "partial stage write: injected failure on the second stage publish");
+            check(partial.size() == 0 && partial.budget().used == 0 && partial.budget().reserved == 0,
+                  "partial stage write: no entry or disk budget reservation remains");
+            check(!fs::exists(partial_dir / "conv-1.session") && !fs::exists(partial_dir / "conv-1.s1.session") &&
+                  !fs::exists(partial_dir / "conv-1.meta"), "partial stage write: no published stage or index remains");
+            size_t leftovers = 0;
+            for (const auto& f : fs::directory_iterator(partial_dir))
+                if (f.path().filename() != ".lock") ++leftovers;
+            check(leftovers == 0, "partial stage write: failed temporary file is cleaned too");
+            partial.close();
+            fs::remove_all(partial_root, ec);
+        }
+        const fs::path kroot = root / "split-root";
+        std::string err;
+        {
+            ConversationSpill sp;
+            check(sp.open(kroot, 64 << 20, err) && !sp.persistent(), "a per-process folder");
+            check(sp.put(split_img({1, 2, 3}, 5), id, err) && sp.size() == 1, "a split entry");
+            check(fs::exists(sp.dir() / "conv-1.session") && fs::exists(sp.dir() / "conv-1.s1.session"), "one file per stage");
+            SavedConversation back;
+            const auto m = sp.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true);
+            check(m.tokens == 3 && sp.take_serial(m.serial, id, {}, back, err) && back.live.gdn == std::vector<uint8_t>(1 << 16, 5) &&
+                  back.stage_images.size() == 1 && back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 6),
+                  "read back with its stage image, byte for byte");
+            check(sp.size() == 0 && !fs::exists(sp.dir() / "conv-1.session") && !fs::exists(sp.dir() / "conv-1.s1.session"),
+                  "a taken entry's files go");
+            sp.close();
+        }
+        fs::path pdir;
+        {
+            ConversationSpill sp;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &id) && sp.persistent() && sp.size() == 0, "the persistent folder opens empty");
+            pdir = sp.dir();
+            check(sp.put(split_img({1, 2, 3}, 5), id, err) && sp.put(split_img({7, 8}, 6), id, err) && sp.size() == 2, "two split entries");
+            check(fs::exists(pdir / "conv-1.s1.session") && fs::exists(pdir / "conv-1.meta"), "the stage file and the index");
+            check(session_magic(pdir / "conv-1.meta") == "SPM3", "SPM3: split-stage count is stored in the new index format");
+            SavedConversation back;
+            const auto m = sp.best(std::vector<int32_t>{7, 8, 9}, {}, true);
+            check(m.tokens == 2 && sp.take_serial(m.serial, id, {}, back, err) && back.stage_images.size() == 1 &&
+                  back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 7) && sp.size() == 2 &&
+                  fs::exists(pdir / "conv-2.s1.session"), "read back whole; the persistent entry stays");
+            touch(pdir / "conv-9.s1.session");   // a later stage's file no index lists
+            sp.close();
+        }
+        {
+            ConversationSpill sp;
+            size_t adopted = 0;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &id, &adopted) && adopted == 2, "the next start adopts both split entries");
+            check(!fs::exists(pdir / "conv-9.s1.session"), "a stage file no index lists goes at that start");
+            SavedConversation back;
+            const auto m = sp.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true);
+            check(m.tokens == 3 && sp.take_serial(m.serial, id, {}, back, err) && back.stage_images.size() == 1 &&
+                  back.stage_images[0].live.gdn == std::vector<uint8_t>(1 << 16, 6), "an adopted split entry reads back whole");
+            std::error_code e2;
+            fs::remove(pdir / "conv-2.s1.session", e2);   // a damaged entry: one stage file lost
+            sp.close();
+        }
+        {
+            ConversationSpill sp;
+            size_t adopted = 0;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &id, &adopted) && adopted == 1 && !fs::exists(pdir / "conv-2.session") &&
+                  !fs::exists(pdir / "conv-2.meta"), "an entry with a stage file missing is not adopted and goes");
+            sp.close();
+        }
+        {
+            ConversationSpill sp;
+            size_t adopted = 0;
+            check(sp.open(kroot, 64 << 20, err, nullptr, &other, &adopted) && adopted == 0 && !fs::exists(pdir / "conv-1.s1.session"),
+                  "other settings: none adopted, their stage files went");
+            sp.close();
+        }
+    }
+    {   // QUIT/EOF persistence: synchronously park the current conversation, then drain the background writer's RAM-parked items.
+        const fs::path quit_root = root / "quit-flush";
+        const SessionFileIdentity quit_id{0x5533, 0x6644};
+        auto quit_img = [](std::vector<int32_t> ids, uint8_t fill) {
+            SavedConversation s;
+            s.live.ids = std::move(ids);
+            s.live.gdn.assign(1 << 16, fill);
+            s.cvec = true;
+            return s;
+        };
+        std::string quit_error;
+        size_t adopted = 0;
+        ConversationSpill tier;
+        check(tier.open(quit_root, 32 << 20, quit_error, nullptr, &quit_id, &adopted), "QUIT flush: persistent tier opens");
+        {
+            BackgroundWriter<SavedConversation> writer([&](const SavedConversation& image) -> uint64_t {
+                uint64_t serial = 0;
+                std::string write_error;
+                return tier.put(image, quit_id, write_error, &serial) ? serial : 0;
+            });
+            writer.push(quit_img({1, 2, 3}, 1));
+            writer.push(quit_img({4, 5, 6}, 2));
+            check(tier.put(quit_img({7, 8, 9}, 3), quit_id, quit_error), "QUIT flush: current conversation is saved synchronously");
+            writer.wait_idle();
+            const auto done = writer.take_done();
+            check(done.size() == 2 && done[0].serial != 0 && done[1].serial != 0,
+                  "QUIT flush: all RAM-parked writes finish before shutdown");
+        }
+        check(tier.size() == 3, "QUIT flush: current plus both parked conversations are indexed");
+        tier.close();
+        ConversationSpill restarted;
+        check(restarted.open(quit_root, 32 << 20, quit_error, nullptr, &quit_id, &adopted) && adopted == 3 && restarted.size() == 3,
+              "QUIT flush: every conversation is available after restart");
+        check(restarted.best(std::vector<int32_t>{7, 8, 9, 10}, {}, true).tokens == 3 &&
+              restarted.best(std::vector<int32_t>{1, 2, 3, 10}, {}, true).tokens == 3 &&
+              restarted.best(std::vector<int32_t>{4, 5, 6, 10}, {}, true).tokens == 3,
+              "QUIT flush: all three persisted conversations match their next prompts");
+        restarted.close();
+        fs::remove_all(quit_root, ec);
     }
     {   // #11116: SSD spill write and read forward SessionWriteOptions / SessionReadLimits progress and phase callbacks
         SavedConversation big;
