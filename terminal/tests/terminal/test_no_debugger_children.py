@@ -196,7 +196,8 @@ STRATA_PROGRAMS = {
     "strata_cli/route_move_cmd.py": 1,    # setup.py --move-to-main (main sets the quiet env, like --update-tier)
     "setup.py": 22,                      # builds, engine probes (including Windows AMD strata-device.exe probe #10245), the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
                                           # re-run of the pulled setup.py (it inherits main's environment, Q6); vm_stat on macOS (free RAM for the
-                                          # Inkling planner, #6662: read-only, nothing of ours)
+                                          # Inkling planner, #6662: read-only, nothing of ours); the stale-config auto-refresh's re-run of setup.py
+                                          # --setup --no-start (refresh_untouched_config, 0.2.37: inherits the caller's environment)
 }
 OTHER_PROGRAMS = {
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
