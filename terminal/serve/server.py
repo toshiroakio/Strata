@@ -3517,7 +3517,7 @@ class StrataEngine:
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                 while True:
-                    if (self._bgen_pipeline and not embeddings and not want_lp and slot is None
+                    if (getattr(self, "_bgen_pipeline", False) and not embeddings and not want_lp and slot is None
                             and not has_muse_images):
                         # STRATA_BGEN_PIPELINE: the pipelined admission of a Glimmer batch text request.  The frame is
                         # registered and the BGEN sent under a short ctl hold (_take_pipeline_slot); ctl is then released
